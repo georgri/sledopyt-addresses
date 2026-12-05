@@ -8,6 +8,7 @@ static SUFFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)["“”']([а-яёa-z])["“”']$"#).unwrap());
 
 struct NumberExpr {
+    expression: Option<crate::arithmetic::Expr>,
     constant: i64,
     coefficients: BTreeMap<usize, i64>,
     suffix: String,
@@ -20,10 +21,14 @@ impl NumberExpr {
         let text: String = raw
             .trim()
             .chars()
-            .filter(|c| !c.is_ascii_whitespace())
+            .filter(|c| !c.is_whitespace())
             .map(|c| match c {
                 '−' | '—' | '–' => '-',
                 'х' | 'Х' | 'X' => 'x',
+                '·' | '∙' | '•' | '×' | '⋅' => '*',
+                '÷' => ':',
+                '₀'..='₉' => char::from(b'0' + (c as u32 - '₀' as u32) as u8),
+                '«' | '»' | '“' | '”' => '"',
                 other => other,
             })
             .collect();
@@ -33,51 +38,82 @@ impl NumberExpr {
                 prefix.strip_suffix('+').unwrap_or(prefix),
                 cap[1].to_lowercase(),
             )
+        } else if let Some((at, suffix)) = text.char_indices().last().filter(|(at, c)| {
+            c.is_alphabetic()
+                && *c != 'x'
+                && text[..*at].ends_with(|p: char| p.is_ascii_digit() || p == ')')
+        }) {
+            (&text[..at], suffix.to_lowercase().collect())
         } else {
             (text.as_str(), String::new())
         };
         ensure!(!expr.is_empty(), "formula has no numeric part");
-        let mut constant = 0i64;
-        let mut coefficients = BTreeMap::<usize, i64>::new();
-        let mut begin = 0;
-        for end in expr
-            .char_indices()
-            .skip(1)
-            .filter(|(_, c)| matches!(c, '+' | '-'))
-            .map(|(i, _)| i)
-            .chain(std::iter::once(expr.len()))
-        {
-            let piece = &expr[begin..end];
-            let implicit;
-            let (sign, body) = if let Some(t) = piece.strip_prefix('-') {
-                ("-", t)
-            } else {
-                ("", piece.trim_start_matches('+'))
-            };
-            let piece = if body.starts_with('x') {
-                implicit = format!("{sign}1*{body}");
-                &implicit
-            } else {
-                piece
-            };
-            let Some(cap) = TERM.captures(piece) else {
-                bail!("unsupported term: {piece}")
-            };
-            let n = cap[1].parse::<i64>().context("invalid number")?;
-            if let Some(index) = cap.get(2) {
-                let idx = index
-                    .as_str()
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|x| *x > 0)
-                    .with_context(|| format!("invalid xi index in term: {piece}"))?;
-                let term = coefficients.entry(idx).or_default();
-                *term = term.checked_add(n).context("coefficient overflow")?;
-            } else {
-                constant = constant.checked_add(n).context("constant overflow")?;
+        ensure!(expr.len() <= 256, "expression is too long");
+        static IMPLICIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([0-9])x").unwrap());
+        let expanded = IMPLICIT.replace_all(expr, "${1}*x");
+        let expr = expanded.as_ref();
+        let linear = (|| -> Result<_> {
+            let mut constant = 0i64;
+            let mut coefficients = BTreeMap::<usize, i64>::new();
+            let mut begin = 0;
+            for end in expr
+                .char_indices()
+                .skip(1)
+                .filter(|(_, c)| matches!(c, '+' | '-'))
+                .map(|(i, _)| i)
+                .chain(std::iter::once(expr.len()))
+            {
+                let piece = &expr[begin..end];
+                let implicit;
+                let (sign, body) = if let Some(t) = piece.strip_prefix('-') {
+                    ("-", t)
+                } else {
+                    ("", piece.trim_start_matches('+'))
+                };
+                let piece = if body.starts_with('x') {
+                    implicit = format!("{sign}1*{body}");
+                    &implicit
+                } else {
+                    piece
+                };
+                let Some(cap) = TERM.captures(piece) else {
+                    bail!("unsupported term: {piece}")
+                };
+                let n = cap[1].parse::<i64>().context("invalid number")?;
+                if let Some(index) = cap.get(2) {
+                    let idx = index
+                        .as_str()
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|x| *x > 0)
+                        .with_context(|| format!("invalid xi index in term: {piece}"))?;
+                    let term = coefficients.entry(idx).or_default();
+                    *term = term.checked_add(n).context("coefficient overflow")?;
+                } else {
+                    constant = constant.checked_add(n).context("constant overflow")?;
+                }
+                begin = end;
             }
-            begin = end;
-        }
+            Ok((constant, coefficients))
+        })();
+        let (constant, coefficients) = match linear {
+            Ok(values) => values,
+            Err(_) => {
+                let expression = crate::arithmetic::Expr::parse(expr)?;
+                let normalized = if suffix.is_empty() {
+                    expr.to_owned()
+                } else {
+                    format!("{expr} + \"{suffix}\"")
+                };
+                return Ok(Self {
+                    expression: Some(expression),
+                    constant: 0,
+                    coefficients: BTreeMap::new(),
+                    suffix,
+                    normalized,
+                });
+            }
+        };
         let mut terms = Vec::new();
         if constant != 0 {
             terms.push(constant.to_string());
@@ -95,6 +131,7 @@ impl NumberExpr {
             normalized.push_str(&format!(" + \"{suffix}\""));
         }
         Ok(Self {
+            expression: None,
             constant,
             coefficients,
             suffix,
@@ -103,6 +140,9 @@ impl NumberExpr {
     }
 
     pub fn house(&self, letters: &[u8]) -> Option<String> {
+        if let Some(expr) = &self.expression {
+            return Some(format!("{}{}", expr.positive(letters)?, self.suffix));
+        }
         let mut n = self.constant;
         for (&index, &coefficient) in &self.coefficients {
             n = n.checked_add(coefficient.checked_mul(i64::from(*letters.get(index - 1)?))?)?;
@@ -112,9 +152,21 @@ impl NumberExpr {
 }
 
 pub fn letters(name: &str, kind: &str) -> Box<[u8]> {
-    crate::numerals::spoken(name, kind)
+    // KLADR omits the dots in some street names. These word forms have an
+    // attested reading; replacing every е would change other names.
+    let spoken = crate::numerals::spoken(name, kind).to_lowercase();
+    static UNDOTTED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:зеленая|зеленый|зеленое|черноозерский|барашевский)\b").unwrap()
+    });
+    UNDOTTED
+        .replace_all(&spoken, |m: &regex::Captures| match &m[0] {
+            "зеленая" => "зелёная",
+            "зеленый" => "зелёный",
+            "зеленое" => "зелёное",
+            "черноозерский" => "чёрноозёрский",
+            _ => "барашёвский",
+        })
         .chars()
-        .flat_map(char::to_lowercase)
         .filter_map(|c| match c {
             'а'..='е' => Some((c as u32 - 'а' as u32 + 1) as u8),
             'ё' => Some(7),
@@ -132,7 +184,10 @@ static LITERAL_SUFFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^([0-9]+)([а-яёa-z])$").unwrap());
 
 pub struct Formula {
-    base: NumberExpr,
+    base: Option<NumberExpr>,
+    pub(crate) largest_even_corpus: bool,
+    source_letters: Option<Box<[u8]>>,
+    registry_kind: &'static str,
     parts: Vec<(&'static str, Operand)>,
     pub normalized: String,
 }
@@ -143,10 +198,9 @@ enum Operand {
 
 fn operand(s: &str, marker: &str) -> Result<Operand> {
     let s = s.trim().trim_end_matches(',').trim();
-    let s = s
-        .strip_prefix('(')
-        .and_then(|v| v.strip_suffix(')'))
-        .unwrap_or(s);
+    if s == "*" {
+        return Ok(Operand::Letter("*".into()));
+    }
     if marker == "лит" {
         let v = s.trim_matches(['"', '“', '”', '\'']).to_lowercase();
         if v == "*" || (v.chars().count() == 1 && v.chars().all(char::is_alphabetic)) {
@@ -164,29 +218,75 @@ fn operand(s: &str, marker: &str) -> Result<Operand> {
 }
 impl Formula {
     pub fn parse(raw: &str) -> Result<Self> {
+        ensure!(raw.len() <= 2048, "query is too long");
+        let (source, raw) = raw
+            .split_once('→')
+            .or_else(|| raw.split_once("->"))
+            .map_or((None, raw), |(name, expr)| (Some(name.trim()), expr));
+        let source_letters = source.map(|name| letters(name, ""));
+        ensure!(
+            source_letters.as_ref().is_none_or(|v| !v.is_empty()),
+            "empty source name"
+        );
         let lower = raw.trim().trim_end_matches(['.', ';']).to_lowercase();
+        // A written «дробь» marks the address separator. Other slashes in
+        // the same expression denote arithmetic division.
+        let lower = if lower.contains("дробь") {
+            lower.replace('/', ":").replace("дробь", "/")
+        } else {
+            lower
+        };
+        let even_suffix = "с наибольшим четным корпусом";
+        let largest_even_corpus = lower.replace('ё', "е").ends_with(even_suffix);
+        let lower = if largest_even_corpus {
+            let at = lower
+                .char_indices()
+                .rev()
+                .nth(even_suffix.chars().count() - 1)
+                .unwrap()
+                .0;
+            format!("{}, корп. *", lower[..at].trim_end())
+        } else {
+            lower
+        };
         let lower = lower
+            .replace("с дробным номером", "/*")
+            .replace("с номером корпуса", "корпус")
             .replace("с литерой", "литера")
             .replace("с литерою", "литера");
         static ANY_LETTER: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)(?:литера|лит\.?)\s*(,|$)").unwrap());
         let lower = ANY_LETTER.replace_all(&lower, "литера *$1");
-        let text = lower
+        let (registry_kind, body) = crate::house::typed_prefix(lower.as_ref());
+        let text = body
             .strip_prefix("дом")
-            .or_else(|| lower.strip_prefix("д."))
-            .unwrap_or(&lower)
+            .or_else(|| body.strip_prefix("д."))
+            .unwrap_or(body)
             .trim();
         let mut segments = Vec::new();
         let mut start = 0;
         let mut marker = "";
+        let mut depth = 0i32;
+        let mut scan = 0;
         for mat in PART.find_iter(text) {
+            for c in text[scan..mat.start()].chars() {
+                if c == '(' {
+                    depth += 1
+                } else if c == ')' {
+                    depth -= 1
+                }
+            }
+            scan = mat.end();
+            if (depth > 0 || !matches!(marker, "" | "/")) && mat.as_str() == "/" {
+                continue;
+            }
             // A quoted suffix, or a terminal letter in a literal such as 21К, is part of the number.
             let before = &text[..mat.start()];
             let after = &text[mat.end()..];
             if before.ends_with(['"', '“', '”', '\''])
                 || (matches!(mat.as_str(), "к" | "с")
                     && after.trim().chars().next().is_none_or(|c| {
-                        !c.is_ascii_digit() && !matches!(c, 'x' | 'х' | '+' | '-' | '(')
+                        !c.is_ascii_digit() && !matches!(c, 'x' | 'х' | '+' | '-' | '(' | '*')
                     }))
             {
                 continue;
@@ -202,10 +302,18 @@ impl Formula {
             start = mat.end();
         }
         segments.push((marker, &text[start..]));
-        let Operand::Expr(base) = operand(segments[0].1, "")? else {
-            unreachable!()
+        let main = segments[0].1.trim().trim_end_matches(',').trim();
+        let base = if (main == "*" || main.is_empty()) && segments.len() > 1 {
+            None
+        } else {
+            let Operand::Expr(expr) = operand(main, "")? else {
+                bail!("missing house expression")
+            };
+            Some(expr)
         };
-        let mut normalized = base.normalized.clone();
+        let mut normalized = base
+            .as_ref()
+            .map_or_else(|| "*".to_string(), |e| e.normalized.clone());
         let mut parts = Vec::new();
         for &(marker, s) in &segments[1..] {
             let value = operand(s, marker)?;
@@ -224,14 +332,39 @@ impl Formula {
             normalized.push_str(n);
             parts.push((marker, value));
         }
+        ensure!(
+            base.is_some()
+                || parts
+                    .iter()
+                    .any(|(_, v)| !matches!(v, Operand::Letter(l) if l=="*")),
+            "at least one component must be specified"
+        );
+        if !registry_kind.is_empty() {
+            normalized = format!("{registry_kind} {normalized}");
+        }
+        if largest_even_corpus {
+            normalized.push_str(" (наибольший чётный)");
+        }
+        if let Some(name) = source {
+            normalized = format!("{name} → {normalized}");
+        }
         Ok(Self {
+            largest_even_corpus,
+            registry_kind,
+            source_letters,
             base,
             parts,
             normalized,
         })
     }
     pub fn house(&self, letters: &[u8]) -> Option<String> {
-        let mut addr = self.base.house(letters)?;
+        let letters = self.source_letters.as_deref().unwrap_or(letters);
+        let mut addr = if let Some(b) = &self.base {
+            b.house(letters)?
+        } else {
+            "*".to_owned()
+        };
+        addr.insert_str(0, self.registry_kind);
         for (marker, v) in &self.parts {
             addr.push_str(marker);
             match v {
@@ -245,6 +378,46 @@ impl Formula {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn arithmetic_and_address_division() {
+        let v = [17, 18, 12, 4, 15, 3];
+        for (text, want) in [
+            ("(x3-x4)*2, стр. x1*2", "16стр34"),
+            ("x2÷2", "9"),
+            ("(x2/2)", "9"),
+            ("(Х₃+3)А", "15а"),
+            ("дом 17, корпус X₂/2", "17к9"),
+            ("(x4:3)*3", "4"),
+            ("(x5:3)/(x2-x5)", "5/3"),
+            ("x5/3 дробь x2-x5", "5/3"),
+            ("X3:2/X4", "6/4"),
+            ("2х3+1", "25"),
+            ("x2/2", "18/2"),
+            ("X3 с дробным номером, стр. 2", "12/*стр2"),
+            ("корпус X2-X3", "*к6"),
+            ("Стройковская → (X2-X3)/(X8-2), стр. X5-3", "2/1стр8"),
+        ] {
+            assert_eq!(
+                Formula::parse(text).unwrap().house(&v).as_deref(),
+                Some(want),
+                "{text}"
+            );
+        }
+        for f in [
+            "x2:0",
+            "x1:2",
+            "(3-4)",
+            "99999999999999999*99999999999999999",
+        ] {
+            assert!(Formula::parse(f).unwrap().house(&v).is_none(), "{f}");
+        }
+        for f in ["*", "* корп. *", "(1+2", "3:)", "x0", "2**3", "()"] {
+            assert!(Formula::parse(f).is_err(), "{f}");
+        }
+        assert_eq!(letters("Черноозерский", "пр-д")[1], 7);
+        assert_eq!(letters("Менделеева", "ул")[1], 6);
+    }
+
     #[test]
     fn formulas() {
         let f = Formula::parse(

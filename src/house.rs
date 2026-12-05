@@ -42,8 +42,29 @@ pub fn database_labels(raw: &str) -> Cow<'_, str> {
     let text = SLASH.replace_all(&s, "/").into_owned();
     Cow::Owned(text)
 }
+// The address type is stored at the start of KLADR's house label for estates,
+// buildings and stand-alone structures. Preserve it in the displayed address.
+const REGISTRY_TYPES: &[(&str, &str, &str)] = &[
+    ("домовладение", "двлд", "домовладение"),
+    ("владение", "влд", "вл."),
+    ("вл.", "влд", "вл."),
+    ("здание", "зд", "зд."),
+    ("сооружение", "соор", "соор."),
+];
+pub(crate) fn typed_prefix(text: &str) -> (&'static str, &str) {
+    for &(full, short, _) in REGISTRY_TYPES {
+        if let Some(tail) = text.strip_prefix(full).or_else(|| text.strip_prefix(short)) {
+            return (short, tail.trim_start_matches('.').trim_start());
+        }
+    }
+    ("", text)
+}
 pub fn display(key: &str) -> String {
-    let mut s = String::new();
+    let (kind, key) = typed_prefix(key);
+    let mut s = REGISTRY_TYPES
+        .iter()
+        .find(|(_, short, _)| *short == kind)
+        .map_or_else(String::new, |(_, _, word)| format!("{word} "));
     let mut pos = 0;
     for c in PRINT.captures_iter(key) {
         let hit = c.get(0).unwrap();
@@ -61,10 +82,15 @@ pub fn display(key: &str) -> String {
     s
 }
 
-// Project a recorded address onto its letter slot, keeping the rest of the address intact.
-static HOUSE_LETTER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([0-9]+(?:/[0-9]+)?)(?:лит)?([а-яёa-z*]+?)((?:(?:к|стр|соор)[0-9].*)?)$").unwrap()
-});
+pub fn address_label(key: &str) -> String {
+    let label = display(key);
+    if typed_prefix(key).0.is_empty() {
+        format!("дом {label}")
+    } else {
+        label
+    }
+}
+
 fn canonical_letter(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -84,31 +110,102 @@ fn canonical_letter(s: &str) -> String {
         })
         .collect()
 }
-pub fn letter_key(house: &str) -> Option<(String, String)> {
-    if house.bytes().all(|b| b.is_ascii_digit() || b == b'/') {
-        return None;
-    }
-    if let Some((prefix, tail)) = house.split_once("лит") {
-        let n = tail
-            .char_indices()
-            .skip(1)
-            .find(|(i, _)| {
-                tail[*i..].starts_with("стр")
-                    || tail[*i..].starts_with("соор")
-                    || tail[*i..]
-                        .strip_prefix('к')
-                        .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
-            })
-            .map(|(i, _)| i)
-            .unwrap_or(tail.len());
-        let (letter, rest) = tail.split_at(n);
-        if !letter.is_empty() && (letter == "*" || letter.chars().all(char::is_alphabetic)) {
-            return Some((format!("{prefix}лит*{rest}"), canonical_letter(letter)));
+// Keep every requested component distinct. A slash is not a corpus, and an
+// omitted denominator may only match a house with the same numerator.
+#[derive(Default, Debug)]
+pub(crate) struct Parts {
+    kind: &'static str,
+    base: String,
+    denominator: String,
+    denominator_letter: String,
+    letter: String,
+    corpus: String,
+    building: String,
+    facility: String,
+}
+
+static COMPONENTS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"^([0-9]+|\*)(?:лит)?([а-яёa-z]*?|\*)(?:/([0-9]+|\*)(?:лит)?([а-яёa-z]*?|\*))?(?:к([0-9]+[а-яёa-z]?|\*))?(?:стр([0-9]+[а-яёa-z]?|\*))?(?:соор([0-9]+[а-яёa-z]?|\*))?$"
+).unwrap()
+});
+
+impl Parts {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let (kind, text) = typed_prefix(text);
+        if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(Self {
+                kind,
+                base: text.to_owned(),
+                ..Self::default()
+            });
         }
+        let m = COMPONENTS.captures(text)?;
+        let field = |i| m.get(i).map_or("", |v| v.as_str());
+        Some(Self {
+            kind,
+            base: field(1).into(),
+            denominator: field(3).into(),
+            denominator_letter: canonical_letter(field(4)),
+            letter: canonical_letter(field(2)),
+            corpus: field(5).into(),
+            building: field(6).into(),
+            facility: field(7).into(),
+        })
     }
-    let parts = HOUSE_LETTER.captures(house)?;
-    Some((
-        format!("{}лит*{}", &parts[1], &parts[3]),
-        canonical_letter(&parts[2]),
-    ))
+
+    pub(crate) fn even_corpus(&self) -> Option<u32> {
+        self.corpus
+            .parse()
+            .ok()
+            .filter(|n: &u32| *n > 0 && n % 2 == 0)
+    }
+
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
+    // 0 = full, 1 = a fractional address by its numerator,
+    // 2 = the registry only has a more specific corpus/building.
+    pub(crate) fn match_rank(&self, candidate: &Self) -> Option<u8> {
+        fn fits(want: &str, value: &str) -> bool {
+            if want == "*" {
+                !value.is_empty()
+            } else {
+                want == value
+            }
+        }
+        if (!self.kind.is_empty() && self.kind != candidate.kind)
+            || !fits(&self.base, &candidate.base)
+            || !fits(&self.letter, &candidate.letter)
+        {
+            return None;
+        }
+        let mut rank = 0;
+        if self.denominator.is_empty() && !candidate.denominator.is_empty() {
+            rank = 1;
+        } else if !fits(&self.denominator, &candidate.denominator)
+            || !fits(&self.denominator_letter, &candidate.denominator_letter)
+        {
+            return None;
+        }
+        for (want, actual) in [
+            (&self.corpus, &candidate.corpus),
+            (&self.building, &candidate.building),
+            (&self.facility, &candidate.facility),
+        ] {
+            if want.is_empty() && !actual.is_empty() {
+                if candidate.denominator.is_empty()
+                    || !(self.denominator.is_empty() || self.denominator == "*")
+                {
+                    rank = 2;
+                } else {
+                    rank = rank.max(1);
+                }
+            } else if !fits(want, actual) {
+                return None;
+            }
+        }
+        Some(rank)
+    }
 }

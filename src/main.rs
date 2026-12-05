@@ -41,7 +41,7 @@ fn main() -> Result<()> {
             rows.len()
         );
         for m in rows {
-            println!("{}, дом {}", m.street, m.house);
+            println!("{}, {}", m.street, sledopyt_addresses::house::address_label(&m.house));
         }
         return Ok(());
     }

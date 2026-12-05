@@ -48,7 +48,8 @@ pub struct Address {
 pub struct Index {
     pub cities: BTreeMap<String, City>,
     dictionary: HashMap<Box<str>, u32>,
-    letter_houses: HashMap<String, Vec<(u32, String, String)>>,
+    records: Vec<(Box<str>, Option<crate::house::Parts>)>,
+    by_number: HashMap<Box<str>, Vec<u32>>,
     suggestions: Vec<(String, String)>,
     types: HashMap<String, u16>,
 }
@@ -321,18 +322,18 @@ impl Index {
             .into_iter()
             .map(|(code, city)| (code.clone(), normalize(&city.name)))
             .collect();
-        idx.index_house_letters();
+        idx.index_house_parts();
         Ok(idx)
     }
-    fn index_house_letters(&mut self) {
-        for (original, &id) in &self.dictionary {
-            if let Some((pattern, letter)) = crate::house::letter_key(original) {
-                self.letter_houses.entry(pattern).or_default().push((
-                    id,
-                    original.to_string(),
-                    letter,
-                ));
+    fn index_house_parts(&mut self) {
+        let mut labels: Vec<_> = self.dictionary.iter().collect();
+        labels.sort_unstable_by_key(|(_, id)| **id);
+        for (label, &id) in labels {
+            let parts = crate::house::Parts::parse(label);
+            if let Some(p) = &parts {
+                self.by_number.entry(p.base().into()).or_default().push(id);
             }
+            self.records.push((label.clone(), parts));
         }
     }
     fn merge(&mut self, overlay: Overlay) {
@@ -457,6 +458,7 @@ impl Index {
         if p.is_empty() {
             return out;
         }
+        let mut patterns = HashMap::new();
         'outer: for (k, c) in self
             .cities
             .range::<str, _>((std::ops::Bound::Included(p), std::ops::Bound::Unbounded))
@@ -476,35 +478,78 @@ impl Index {
                 let Some(house) = formula.house(&street.letters) else {
                     continue;
                 };
-                let mut record = |id: u32, label: &str| {
-                    if street.houses.binary_search(&id).is_ok()
-                        && seen.insert((
-                            c.name.to_lowercase(),
-                            street.display.to_lowercase(),
-                            label.to_owned(),
-                        ))
-                    {
+                let pattern = patterns
+                    .entry(house.clone())
+                    .or_insert_with(|| crate::house::Parts::parse(&house));
+                let exact = self.dictionary.get(house.as_str()).copied();
+                let mut matched = Vec::new();
+                let mut consider = |id: u32| {
+                    let (_, p) = &self.records[id as usize];
+                    let rank = if Some(id) == exact {
+                        Some(0)
+                    } else {
+                        pattern
+                            .as_ref()
+                            .zip(p.as_ref())
+                            .and_then(|(want, actual)| want.match_rank(actual))
+                    };
+                    if let Some(rank) = rank {
+                        matched.push((rank, id));
+                    }
+                };
+                if let Some(bucket) = pattern
+                    .as_ref()
+                    .and_then(|p| self.by_number.get(p.base()))
+                    .filter(|ids| ids.len() < street.houses.len())
+                {
+                    for &id in bucket {
+                        if street.houses.binary_search(&id).is_ok() {
+                            consider(id);
+                        }
+                    }
+                    // Rare nonstandard registry labels are still searchable verbatim.
+                    if let Some(id) = exact.filter(|&id| {
+                        self.records[id as usize].1.is_none()
+                            && street.houses.binary_search(&id).is_ok()
+                    }) {
+                        consider(id);
+                    }
+                } else {
+                    for &id in &street.houses {
+                        consider(id);
+                    }
+                }
+                if formula.largest_even_corpus {
+                    let corpus = |id: u32| {
+                        self.records[id as usize]
+                            .1
+                            .as_ref()
+                            .and_then(|p| p.even_corpus())
+                    };
+                    let largest = matched.iter().filter_map(|&(_, id)| corpus(id)).max();
+                    matched.retain(|&(_, id)| largest.is_some() && corpus(id) == largest);
+                }
+                let fallback = !matched.iter().any(|(rank, _)| *rank < 2);
+                for (rank, id) in matched {
+                    if rank == 2 && !fallback {
+                        continue;
+                    }
+                    let label = &self.records[id as usize].0;
+                    if seen.insert((
+                        c.name.to_lowercase(),
+                        street.display.to_lowercase(),
+                        label.clone(),
+                    )) {
                         out.push(Address {
                             city: c.name.clone(),
                             street: street.display.to_string(),
-                            house: label.to_owned(),
+                            house: label.to_string(),
                             km: None,
                             location: None,
                         });
-                    }
-                    limit > 0 && out.len() == limit
-                };
-                if let Some((pattern, wanted)) = crate::house::letter_key(&house) {
-                    if let Some(variants) = self.letter_houses.get(&pattern) {
-                        for (id, label, letter) in variants {
-                            if (wanted == "*" || &wanted == letter) && record(*id, label) {
-                                break 'outer;
-                            }
+                        if limit > 0 && out.len() == limit {
+                            break 'outer;
                         }
-                    }
-                } else if let Some(&id) = self.dictionary.get(house.as_str()) {
-                    if record(id, &house) {
-                        break 'outer;
                     }
                 }
             }
@@ -517,6 +562,44 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numerator_and_explicit_address_parts() {
+        let mut idx = Index::default();
+        let mut city = City {
+            name: "Шатура".into(),
+            kind: "г".into(),
+            ..Default::default()
+        };
+        let mut st = Street::new("Московская", "ул", &mut idx.types);
+        add_houses(
+            "5,5/2,5/3стр2,5/4ак1,2/5,51/2,10астр1,4,4к2,4к6,4к7,влд6,влд7/15,10,влд10",
+            "",
+            &mut idx.dictionary,
+            &mut st.houses,
+        );
+        st.houses.sort_unstable();
+        city.streets.push(st);
+        idx.cities.insert("50000000000".into(), city);
+        idx.index_house_parts();
+        let homes = |q| {
+            idx.find("50000000000", &Formula::parse(q).unwrap(), 0)
+                .into_iter()
+                .map(|a| a.house)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(homes("X6+2"), ["5", "5/2", "5/3стр2", "5/4ак1"]);
+        assert_eq!(homes("5 с дробным номером, стр. 2"), ["5/3стр2"]);
+        assert_eq!(homes("5/2"), ["5/2"]);
+        assert_eq!(homes("5/4а,корп.1"), ["5/4ак1"]);
+        assert_eq!(homes("10А"), ["10астр1"]);
+        assert_eq!(homes("4 с наибольшим чётным корпусом"), ["4к6"]);
+        assert_eq!(homes("корпус 7"), ["4к7"]);
+        assert!(homes("5, корп. 7").is_empty());
+        assert_eq!(homes("6"), ["влд6"]);
+        assert_eq!(homes("владение 7"), ["влд7/15"]);
+        assert_eq!(homes("вл. 10"), ["влд10"]);
+        assert_eq!(crate::house::display("влд7/15"), "вл. 7/15");
+    }
     #[test]
     fn competition_addresses_and_street_types() {
         let mut idx = Index::default();
@@ -541,7 +624,7 @@ mod tests {
             city.streets.push(s);
         }
         idx.cities.insert("77000000000".into(), city);
-        idx.index_house_letters();
+        idx.index_house_parts();
         let matches = |expr: &str, kind: &str| {
             idx.find_filtered(
                 "77000000000",

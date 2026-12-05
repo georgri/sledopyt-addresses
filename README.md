@@ -24,7 +24,7 @@ Supported:
 - integers (`1`, `-4`)
 - variables `x1`, `x2`, ... (`xN` = number in Russian alphabet of N-th letter in street name)
 - `+`, `-`
-- multiplication `k*xN` (example: `3*x2`)
+- parentheses, multiplication on either side, and arithmetic division with `:` or `÷`; each address component must evaluate to a positive integer
 - optional suffix letter in quotes: `+ "б"`
 
 Example:
@@ -35,7 +35,7 @@ Example:
 
 ### Sledopyt addresses and numbered streets
 
-Use independent expressions for each address component. For example, `дом X3+1, корп. X5+3`, `X2/7`, `12/3к2стр1`, or `7 лит. А`. Slash separates two parts of one house number. A search for a plain `7` does not match the denominator of `6/7`.
+Use independent expressions for each address component. For example, `дом X3+1, корп. X5+3`, `X2/7`, `12/3к2стр1`, or `7 лит. А`. Slash separates two parts of one house number. A plain numerator returns registered fractional addresses too. Use `X2 с дробным номером` to require a denominator, `корпус X1-X4` for an unspecified base, or `X1+2 с наибольшим чётным корпусом` for the largest even corpus. If a number exists only with further corpus/building details, results retain the registry labels. A name supplied before an arrow provides the letters independently of the address street, e.g. `Стройковская → (X2-X3)/(X8-2), стр. X5-3`. A search for a plain `7` does not match the denominator of `6/7`.
 
 The letter sequence uses Russian spoken street names and includes **ё**. It excludes the street type. On **9 Мая**, the second letter of **Девятого Мая** is **Е** (6). In **Пятый Донской**, the third letter is **Т** (20), the fifth is **Й** (11), so the compound formula above gives **21 корп. 14**. Ordinals, month names, years and anniversary names are handled from their spelling. Local names with irregular readings may differ.
 
