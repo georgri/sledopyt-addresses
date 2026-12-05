@@ -110,18 +110,67 @@ fn canonical_letter(s: &str) -> String {
         })
         .collect()
 }
-// Keep every requested component distinct. A slash is not a corpus, and an
-// omitted denominator may only match a house with the same numerator.
+// A house label references a small shared vocabulary (e.g. "1", "а", "стр").
+// Empty and wildcard are distinct from a query component absent from the registry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Component(u32);
+impl Component {
+    const EMPTY: Self = Self(0);
+    const ANY: Self = Self(1);
+    const UNKNOWN: Self = Self(u32::MAX);
+
+    fn matches(self, actual: Self) -> bool {
+        if self == Self::ANY {
+            actual != Self::EMPTY
+        } else {
+            self == actual
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Components(std::collections::HashMap<Box<str>, Component>);
+impl Components {
+    fn lookup(&self, text: &str) -> Component {
+        match text {
+            "" => Component::EMPTY,
+            "*" => Component::ANY,
+            _ => self.0.get(text).copied().unwrap_or(Component::UNKNOWN),
+        }
+    }
+
+    pub(crate) fn parse_label(&mut self, text: &str) -> Option<Parts> {
+        Parts::parse(text, |s| {
+            let known = self.lookup(s);
+            if known != Component::UNKNOWN {
+                return known;
+            }
+            let next = u32::try_from(self.0.len() + 2).expect("too many house components");
+            assert_ne!(next, Component::UNKNOWN.0);
+            let id = Component(next);
+            self.0.insert(s.into(), id);
+            id
+        })
+    }
+
+    pub(crate) fn parse_query(&self, text: &str) -> Option<Parts> {
+        Parts::parse(text, |s| self.lookup(s))
+    }
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct Parts {
-    kind: &'static str,
-    base: String,
-    denominator: String,
-    denominator_letter: String,
-    letter: String,
-    corpus: String,
-    building: String,
-    facility: String,
+    kind: Component,
+    pub(crate) base: Component,
+    denominator: Component,
+    denominator_letter: Component,
+    letter: Component,
+    corpus: Component,
+    building: Component,
+    facility: Component,
+    // Preserve textual equality ("01" vs "1") as well as numeric operations.
+    number: Option<std::num::NonZeroU64>,
+    even_corpus: Option<std::num::NonZeroU32>,
 }
 
 static COMPONENTS: LazyLock<Regex> = LazyLock::new(|| {
@@ -131,88 +180,106 @@ static COMPONENTS: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 impl Parts {
-    pub(crate) fn parse(text: &str) -> Option<Self> {
+    fn parse(text: &str, mut component: impl FnMut(&str) -> Component) -> Option<Self> {
         let (kind, text) = typed_prefix(text);
         if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
             return Some(Self {
-                kind,
-                base: text.to_owned(),
+                kind: component(kind),
+                base: component(text),
+                number: text.parse().ok(),
                 ..Self::default()
             });
         }
         let m = COMPONENTS.captures(text)?;
         let field = |i| m.get(i).map_or("", |v| v.as_str());
         Some(Self {
-            kind,
-            base: field(1).into(),
-            denominator: field(3).into(),
-            denominator_letter: canonical_letter(field(4)),
-            letter: canonical_letter(field(2)),
-            corpus: field(5).into(),
-            building: field(6).into(),
-            facility: field(7).into(),
+            kind: component(kind),
+            base: component(field(1)),
+            denominator: component(field(3)),
+            denominator_letter: component(&canonical_letter(field(4))),
+            letter: component(&canonical_letter(field(2))),
+            corpus: component(field(5)),
+            building: component(field(6)),
+            facility: component(field(7)),
+            number: field(1).parse().ok(),
+            even_corpus: field(5)
+                .parse::<std::num::NonZeroU32>()
+                .ok()
+                .filter(|n| n.get() % 2 == 0),
         })
     }
 
     pub(crate) fn even_corpus(&self) -> Option<u32> {
-        self.corpus
-            .parse()
-            .ok()
-            .filter(|n: &u32| *n > 0 && n % 2 == 0)
-    }
-
-    pub(crate) fn base(&self) -> &str {
-        &self.base
+        self.even_corpus.map(|n| n.get())
     }
 
     // 0 = full, 1 = a fractional address by its numerator,
     // 2 = the registry only has a more specific corpus/building.
     pub(crate) fn match_rank(&self, candidate: &Self, multiple: bool) -> Option<u8> {
-        fn fits(want: &str, value: &str) -> bool {
-            if want == "*" {
-                !value.is_empty()
-            } else {
-                want == value
-            }
-        }
         let base_matches = if multiple {
-            let divisor = self.base.parse::<u64>().ok()?;
-            let number = candidate.base.parse::<u64>().ok()?;
-            number > 0 && number.checked_rem(divisor) == Some(0)
+            candidate.number?.get() % self.number?.get() == 0
         } else {
-            fits(&self.base, &candidate.base)
+            self.base.matches(candidate.base)
         };
-        if (!self.kind.is_empty() && self.kind != candidate.kind)
+        if (self.kind != Component::EMPTY && self.kind != candidate.kind)
             || !base_matches
-            || !fits(&self.letter, &candidate.letter)
+            || !self.letter.matches(candidate.letter)
         {
             return None;
         }
         let mut rank = 0;
-        if self.denominator.is_empty() && !candidate.denominator.is_empty() {
+        if (self.denominator == Component::EMPTY) && candidate.denominator != Component::EMPTY {
             rank = 1;
-        } else if !fits(&self.denominator, &candidate.denominator)
-            || !fits(&self.denominator_letter, &candidate.denominator_letter)
+        } else if !self.denominator.matches(candidate.denominator)
+            || !self
+                .denominator_letter
+                .matches(candidate.denominator_letter)
         {
             return None;
         }
         for (want, actual) in [
-            (&self.corpus, &candidate.corpus),
-            (&self.building, &candidate.building),
-            (&self.facility, &candidate.facility),
+            (self.corpus, candidate.corpus),
+            (self.building, candidate.building),
+            (self.facility, candidate.facility),
         ] {
-            if want.is_empty() && !actual.is_empty() {
-                if candidate.denominator.is_empty()
-                    || !(self.denominator.is_empty() || self.denominator == "*")
+            if want == Component::EMPTY && actual != Component::EMPTY {
+                if candidate.denominator == Component::EMPTY
+                    || !((self.denominator == Component::EMPTY)
+                        || self.denominator == Component::ANY)
                 {
                     rank = 2;
                 } else {
                     rank = rank.max(1);
                 }
-            } else if !fits(want, actual) {
+            } else if !want.matches(actual) {
                 return None;
             }
         }
         Some(rank)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_components_preserve_text_and_numeric_matching() {
+        let mut components = Components::default();
+        let actual = components.parse_label("014/2bк04").unwrap();
+        let rank = |q, multiple| {
+            components
+                .parse_query(q)
+                .unwrap()
+                .match_rank(&actual, multiple)
+        };
+        assert_eq!(rank("014/2вк04", false), Some(0));
+        assert_eq!(rank("14/2вк04", false), None);
+        assert_eq!(rank("014/2вк4", false), None);
+        assert_eq!(rank("014/2*к*", false), Some(0));
+        assert_eq!(rank("014/2як04", false), None);
+        assert_eq!(rank("7/2вк04", true), Some(0));
+        assert_eq!(rank("0/2вк04", true), None);
+        assert_eq!(actual.even_corpus(), Some(4));
     }
 }

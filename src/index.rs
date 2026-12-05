@@ -15,27 +15,77 @@ use std::{
 pub struct City {
     pub name: String,
     pub kind: String,
-    streets: Vec<Street>,
+    streets: Box<[Street]>,
+    houses: Box<[u32]>,
 }
 struct Street {
-    display: Box<str>,
-    letters: StreetName,
-    houses: Vec<u32>,
-    kind: u16,
+    name: u32,
+    house_count: usize,
 }
-impl Street {
-    fn new(name: &str, kind: &str, types: &mut HashMap<String, u16>) -> Self {
-        let canonical = crate::street::canonical(&kind.to_lowercase()).into_owned();
-        let next = types.len() as u16;
-        let kind_id = *types.entry(canonical).or_insert(next);
-        Self {
-            display: format!("{name} {kind}").trim().into(),
-            letters: street_name(name, kind),
-            kind: kind_id,
-            houses: Vec::new(),
+impl City {
+    fn streets_with_houses(&self) -> impl Iterator<Item = (u32, &[u32])> {
+        let mut remaining = self.houses.as_ref();
+        self.streets.iter().map(move |street| {
+            let (houses, rest) = remaining.split_at(street.house_count);
+            remaining = rest;
+            (street.name, houses)
+        })
+    }
+}
+#[derive(Default)]
+struct PendingCity {
+    name: String,
+    kind: String,
+    streets: Vec<PendingStreet>,
+}
+struct PendingStreet {
+    name: u32,
+    houses: Vec<u32>,
+}
+impl PendingCity {
+    fn finish(mut self) -> City {
+        for street in &mut self.streets {
+            street.houses.sort_unstable();
+            street.houses.dedup();
+        }
+        self.streets.retain(|street| !street.houses.is_empty());
+        let total = self.streets.iter().map(|street| street.houses.len()).sum();
+        let mut houses = Vec::with_capacity(total);
+        let streets = self
+            .streets
+            .into_iter()
+            .map(|street| {
+                let house_count = street.houses.len();
+                houses.extend(street.houses);
+                Street {
+                    name: street.name,
+                    house_count,
+                }
+            })
+            .collect();
+        City {
+            name: self.name,
+            kind: self.kind,
+            streets,
+            houses: houses.into_boxed_slice(),
         }
     }
 }
+
+struct Suggestion {
+    code: Box<str>,
+    // Byte offset immediately after the separator in suggestion_names.
+    end: usize,
+}
+struct StreetInfo {
+    display: Box<str>,
+    letters: StreetName,
+    kind: u16,
+}
+// Only used while loading. Keep the original kind spelling for display and
+// for numeric street-name inflection, even when two kinds share a filter.
+#[derive(Default)]
+struct StreetNames(HashMap<Box<str>, HashMap<Box<str>, u32>>);
 #[derive(Clone, Debug)]
 pub struct Address {
     pub city: String,
@@ -49,8 +99,11 @@ pub struct Index {
     pub cities: BTreeMap<String, City>,
     dictionary: HashMap<Box<str>, u32>,
     records: Vec<(Box<str>, Option<crate::house::Parts>)>,
-    by_number: HashMap<Box<str>, Vec<u32>>,
-    suggestions: Vec<(String, String)>,
+    components: crate::house::Components,
+    by_number: HashMap<crate::house::Component, Vec<u32>>,
+    names: Vec<StreetInfo>,
+    suggestions: Vec<Suggestion>,
+    suggestion_names: String,
     types: HashMap<String, u16>,
 }
 
@@ -181,9 +234,36 @@ struct GarStreet {
 }
 
 impl Index {
+    fn street(&mut self, name: &str, kind: &str, names: &mut StreetNames) -> PendingStreet {
+        let by_name = if let Some(by_name) = names.0.get_mut(kind) {
+            by_name
+        } else {
+            names.0.entry(kind.into()).or_default()
+        };
+        let id = if let Some(id) = by_name.get(name) {
+            *id
+        } else {
+            let canonical = crate::street::canonical(&kind.to_lowercase()).into_owned();
+            let next = u16::try_from(self.types.len()).expect("too many street types");
+            let kind_id = *self.types.entry(canonical).or_insert(next);
+            let id = u32::try_from(self.names.len()).expect("too many street names");
+            self.names.push(StreetInfo {
+                display: format!("{name} {kind}").trim().into(),
+                letters: street_name(name, kind),
+                kind: kind_id,
+            });
+            by_name.insert(name.into(), id);
+            id
+        };
+        PendingStreet {
+            name: id,
+            houses: Vec::new(),
+        }
+    }
+
     pub fn load(source: &Path, overlay: Option<&Path>) -> Result<Self> {
         let tables = Tables::open(source)?;
-        let mut cities = Vec::<City>::new();
+        let mut cities = Vec::<PendingCity>::new();
         let mut city_ids = HashMap::<String, usize>::new();
         tables.rows(
             "KLADR.DBF",
@@ -198,7 +278,7 @@ impl Index {
                     .trim()
                     .to_owned();
                 let id = *city_ids.entry(code.into()).or_insert_with(|| {
-                    cities.push(City::default());
+                    cities.push(PendingCity::default());
                     cities.len() - 1
                 });
                 cities[id].name = name;
@@ -206,7 +286,8 @@ impl Index {
                 Ok(())
             },
         )?;
-        let mut types = HashMap::new();
+        let mut idx = Index::default();
+        let mut names = StreetNames::default();
         let mut street_ids = HashMap::<[u8; 17], (usize, usize)>::new();
         tables.rows(
             "STREET.DBF",
@@ -220,7 +301,7 @@ impl Index {
                     Some(i) => *i,
                     None => {
                         let id = cities.len();
-                        cities.push(City {
+                        cities.push(PendingCity {
                             name: citycode.into(),
                             ..Default::default()
                         });
@@ -230,15 +311,11 @@ impl Index {
                 };
                 let streets = &mut cities[id].streets;
                 street_ids.insert(code[..17].try_into()?, (id, streets.len()));
-                streets.push(Street::new(
-                    decode(name).trim(),
-                    decode(kind).trim(),
-                    &mut types,
-                ));
+                streets.push(idx.street(decode(name).trim(), decode(kind).trim(), &mut names));
                 Ok(())
             },
         )?;
-        let mut dictionary = HashMap::new();
+
         tables.rows(
             "DOMA.DBF",
             ["CODE", "NAME", "?KORP"],
@@ -252,14 +329,14 @@ impl Index {
                             add_houses(
                                 &text,
                                 &corpus,
-                                &mut dictionary,
+                                &mut idx.dictionary,
                                 &mut cities[c].streets[s].houses,
                             );
                         } else {
                             add_houses(
                                 &text.to_lowercase(),
                                 &corpus,
-                                &mut dictionary,
+                                &mut idx.dictionary,
                                 &mut cities[c].streets[s].houses,
                             );
                         }
@@ -269,32 +346,29 @@ impl Index {
             },
         )?;
         drop(street_ids);
-        let mut idx = Index {
-            dictionary,
-            types,
-            ..Default::default()
-        };
+        let mut pending = BTreeMap::new();
         for (code, id) in city_ids {
-            idx.cities.insert(code, std::mem::take(&mut cities[id]));
+            pending.insert(code, std::mem::take(&mut cities[id]));
         }
         drop(cities);
         if let Some(path) = overlay {
             match File::open(path) {
-                Ok(f) => idx
-                    .merge(serde_json::from_reader(BufReader::new(f)).context("GAR overlay JSON")?),
+                Ok(f) => idx.merge(
+                    serde_json::from_reader(BufReader::new(f)).context("GAR overlay JSON")?,
+                    &mut names,
+                    &mut pending,
+                ),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     eprintln!("GAR overlay is not available yet, continuing with KLADR")
                 }
                 Err(e) => return Err(e.into()),
             }
         }
+        drop(names);
+        idx.names.shrink_to_fit();
         let mut counts = HashMap::<Box<str>, usize>::new();
-        for (code, city) in &mut idx.cities {
-            for street in &mut city.streets {
-                street.houses.sort_unstable();
-                street.houses.dedup();
-                street.houses.shrink_to_fit();
-            }
+        for (code, city) in pending {
+            // Count all registered streets for suggestions, including those without houses.
             if !city.streets.is_empty() {
                 for (i, c) in code.char_indices() {
                     let p = &code[..i + c.len_utf8()];
@@ -305,6 +379,7 @@ impl Index {
                     }
                 }
             }
+            idx.cities.insert(code, city.finish());
         }
         let mut suggestions: Vec<_> = idx
             .cities
@@ -318,32 +393,44 @@ impl Index {
                 .then_with(|| ca.name.cmp(&cb.name))
                 .then_with(|| a.cmp(b))
         });
-        idx.suggestions = suggestions
-            .into_iter()
-            .map(|(code, city)| (code.clone(), normalize(&city.name)))
-            .collect();
+        idx.suggestions.reserve_exact(suggestions.len());
+        for (code, city) in suggestions {
+            idx.suggestion_names.push_str(&normalize(&city.name));
+            idx.suggestion_names.push('\n');
+            idx.suggestions.push(Suggestion {
+                code: code.as_str().into(),
+                end: idx.suggestion_names.len(),
+            });
+        }
+        idx.suggestion_names.shrink_to_fit();
         idx.index_house_parts();
         Ok(idx)
     }
     fn index_house_parts(&mut self) {
         let mut labels: Vec<_> = self.dictionary.iter().collect();
         labels.sort_unstable_by_key(|(_, id)| **id);
+        self.records.reserve_exact(labels.len());
         for (label, &id) in labels {
-            let parts = crate::house::Parts::parse(label);
+            let parts = self.components.parse_label(label);
             if let Some(p) = &parts {
-                self.by_number.entry(p.base().into()).or_default().push(id);
+                self.by_number.entry(p.base).or_default().push(id);
             }
             self.records.push((label.clone(), parts));
         }
     }
-    fn merge(&mut self, overlay: Overlay) {
+    fn merge(
+        &mut self,
+        overlay: Overlay,
+        names: &mut StreetNames,
+        pending: &mut BTreeMap<String, PendingCity>,
+    ) {
         for region in overlay.regions {
             let code = region.code.trim();
             if code.is_empty() {
                 continue;
             }
             let name = region.name.trim();
-            let mut city = City {
+            let mut city = PendingCity {
                 name: if name.is_empty() {
                     code.into()
                 } else {
@@ -356,7 +443,7 @@ impl Index {
                 if st.name.trim().is_empty() {
                     continue;
                 }
-                let mut street = Street::new(st.name.trim(), st.kind.trim(), &mut self.types);
+                let mut street = self.street(st.name.trim(), st.kind.trim(), names);
                 for h in st.houses {
                     let h = h.trim().to_lowercase();
                     if !h.is_empty() {
@@ -368,7 +455,7 @@ impl Index {
                 }
             }
             if !city.streets.is_empty() {
-                self.cities.insert(code.into(), city);
+                pending.insert(code.into(), city);
             }
         }
     }
@@ -408,31 +495,49 @@ impl Index {
                     .unwrap_or(t)
             })
             .collect();
-        let mut matches: Vec<_> = self
-            .suggestions
+        // Locate the most selective token across the packed names in one pass.
+        // Normalized tokens cannot contain the newline separating adjacent names.
+        let needle = *roots
             .iter()
-            .filter_map(|(code, n)| {
-                if !roots.iter().all(|root| n.contains(root)) {
-                    return None;
-                }
-                let whole = n.split_whitespace().next().unwrap_or("");
-                let rank = if whole == q {
-                    0
-                } else if roots.len() == 1 && whole.starts_with(roots[0]) {
-                    1
-                } else if tokens.iter().all(|t| n.contains(t)) {
-                    2
-                } else {
-                    3
-                };
-                Some((rank, code))
-            })
-            .collect();
+            .max_by_key(|r| r.len())
+            .expect("nonempty query");
+        let mut hits = self.suggestion_names.match_indices(needle).peekable();
+        let mut matches = Vec::new();
+        let mut start = 0;
+        for entry in &self.suggestions {
+            let name_start = start;
+            start = entry.end;
+            let Some(&(offset, _)) = hits.peek() else {
+                break;
+            };
+            if offset >= entry.end {
+                continue;
+            }
+            while hits.next_if(|(at, _)| *at < entry.end).is_some() {}
+            let name = &self.suggestion_names[name_start..entry.end - 1];
+            if !roots
+                .iter()
+                .all(|root| *root == needle || name.contains(root))
+            {
+                continue;
+            }
+            let whole = name.split_whitespace().next().unwrap_or("");
+            let rank = if whole == q {
+                0
+            } else if roots.len() == 1 && whole.starts_with(roots[0]) {
+                1
+            } else if tokens.iter().all(|t| name.contains(t)) {
+                2
+            } else {
+                3
+            };
+            matches.push((rank, entry.code.as_ref()));
+        }
         matches.sort_by_key(|(rank, _)| *rank);
         matches
             .into_iter()
             .take(if limit == 0 { usize::MAX } else { limit })
-            .map(|(_, code)| (code.as_str(), &self.cities[code]))
+            .map(|(_, code)| (code, &self.cities[code]))
             .collect()
     }
     pub fn known_type(&self, kind: &str) -> bool {
@@ -471,17 +576,21 @@ impl Index {
             {
                 continue;
             }
-            for street in &c.streets {
-                if !filter.is_empty() && !kinds.contains(&street.kind) {
+            for (name, houses) in c.streets_with_houses() {
+                let info = &self.names[name as usize];
+                if !filter.is_empty() && !kinds.contains(&info.kind) {
                     continue;
                 }
-                let Some(house) = formula.house_for(&street.letters) else {
+                let Some(house) = formula.house_for(&info.letters) else {
                     continue;
                 };
-                let pattern = patterns
-                    .entry(house.clone())
-                    .or_insert_with(|| crate::house::Parts::parse(&house));
-                let exact = self.dictionary.get(house.as_str()).copied();
+                let (pattern, exact) = patterns.entry(house).or_insert_with_key(|house| {
+                    (
+                        self.components.parse_query(house),
+                        self.dictionary.get(house.as_str()).copied(),
+                    )
+                });
+                let exact = *exact;
                 let mut matched = Vec::new();
                 let mut consider = |id: u32| {
                     let (_, p) = &self.records[id as usize];
@@ -500,23 +609,22 @@ impl Index {
                 if let Some(bucket) = pattern
                     .as_ref()
                     .filter(|_| !formula.multiple)
-                    .and_then(|p| self.by_number.get(p.base()))
-                    .filter(|ids| ids.len() < street.houses.len())
+                    .and_then(|p| self.by_number.get(&p.base))
+                    .filter(|ids| ids.len() < houses.len())
                 {
                     for &id in bucket {
-                        if street.houses.binary_search(&id).is_ok() {
+                        if houses.binary_search(&id).is_ok() {
                             consider(id);
                         }
                     }
                     // Rare nonstandard registry labels are still searchable verbatim.
                     if let Some(id) = exact.filter(|&id| {
-                        self.records[id as usize].1.is_none()
-                            && street.houses.binary_search(&id).is_ok()
+                        self.records[id as usize].1.is_none() && houses.binary_search(&id).is_ok()
                     }) {
                         consider(id);
                     }
                 } else {
-                    for &id in &street.houses {
+                    for &id in houses {
                         consider(id);
                     }
                 }
@@ -536,14 +644,10 @@ impl Index {
                         continue;
                     }
                     let label = &self.records[id as usize].0;
-                    if seen.insert((
-                        c.name.to_lowercase(),
-                        street.display.to_lowercase(),
-                        label.clone(),
-                    )) {
+                    if seen.insert((c.name.to_lowercase(), info.display.to_lowercase(), id)) {
                         out.push(Address {
                             city: c.name.clone(),
-                            street: street.display.to_string(),
+                            street: info.display.to_string(),
                             house: label.to_string(),
                             km: None,
                             location: None,
@@ -566,12 +670,12 @@ mod tests {
     #[test]
     fn numerator_and_explicit_address_parts() {
         let mut idx = Index::default();
-        let mut city = City {
+        let mut city = PendingCity {
             name: "Шатура".into(),
             kind: "г".into(),
             ..Default::default()
         };
-        let mut st = Street::new("Московская", "ул", &mut idx.types);
+        let mut st = idx.street("Московская", "ул", &mut StreetNames::default());
         add_houses(
             "5,5/2,5/3стр2,5/4ак1,2/5,51/2,10астр1,4,4к2,4к6,4к7,влд6,влд7/15,10,влд10",
             "",
@@ -580,7 +684,7 @@ mod tests {
         );
         st.houses.sort_unstable();
         city.streets.push(st);
-        idx.cities.insert("50000000000".into(), city);
+        idx.cities.insert("50000000000".into(), city.finish());
         idx.index_house_parts();
         let homes = |q| {
             idx.find("50000000000", &Formula::parse(q).unwrap(), 0)
@@ -604,17 +708,18 @@ mod tests {
     #[test]
     fn competition_addresses_and_street_types() {
         let mut idx = Index::default();
-        let mut city = City {
+        let mut city = PendingCity {
             name: "Москва".into(),
             kind: "г".into(),
             ..Default::default()
         };
+        let mut names = StreetNames::default();
         for (name, kind, houses) in [
             ("5-й Донской", "проезд", "21к14,21стр14,21к14А"),
             ("5-й Донской", "пр-кт", "21к14"),
             ("9 Мая", "ул.", "6/7,6/7к2стр1,6а,6литб,6ак14,6к14"),
         ] {
-            let mut s = Street::new(name, kind, &mut idx.types);
+            let mut s = idx.street(name, kind, &mut names);
             add_houses(
                 &houses.to_lowercase(),
                 "",
@@ -624,7 +729,7 @@ mod tests {
             s.houses.sort_unstable();
             city.streets.push(s);
         }
-        idx.cities.insert("77000000000".into(), city);
+        idx.cities.insert("77000000000".into(), city.finish());
         idx.index_house_parts();
         let matches = |expr: &str, kind: &str| {
             idx.find_filtered(
