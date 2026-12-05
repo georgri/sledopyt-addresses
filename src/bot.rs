@@ -44,6 +44,7 @@ struct Session {
     location: Option<(f64, f64)>,
 }
 
+#[derive(Clone)]
 struct Telegram {
     http: Client,
     base: String,
@@ -84,7 +85,7 @@ impl Telegram {
         Ok(())
     }
     fn location_prompt(&self, chat: i64, count: usize) -> Result<()> {
-        self.keyboard(chat,&format!("Хочешь отсортировать найденные адреса по расстоянию от текущего местоположения?\nОценка времени: около {} сек. (геокодирование через OpenStreetMap)\nНажми кнопку ниже, чтобы отправить геопозицию. После получения геопозиции сортировка начнётся автоматически.",count.max(1)),
+        self.keyboard(chat,&format!("Хочешь отсортировать найденные адреса по расстоянию от текущего местоположения?\nОценка времени: около {} сек. (геокодирование через OpenStreetMap)\nНажми кнопку ниже, чтобы отправить геопозицию. После получения геопозиции сортировка начнётся автоматически. Остановить её можно через /cancel.",count.max(1)),
             vec![vec![json!({"text":"📍 Отправить текущую геопозицию","request_location":true})]])
     }
 }
@@ -110,9 +111,23 @@ fn split_message(mut s: &str, limit: usize) -> Vec<&str> {
     parts
 }
 
+enum Event {
+    Updates(Vec<Update>, std::sync::mpsc::Sender<()>),
+    Sorted {
+        user: i64,
+        chat: i64,
+        id: u64,
+        results: Result<Vec<Address>>,
+    },
+}
 pub struct Bot {
     index: Index,
-    geo: Geocoder,
+    geo: std::sync::Arc<Geocoder>,
+    runtime: tokio::runtime::Runtime,
+    events: std::sync::mpsc::Sender<Event>,
+    inbox: std::sync::mpsc::Receiver<Event>,
+    jobs: HashMap<i64, (u64, tokio::task::JoinHandle<()>)>,
+    next_job: u64,
     tg: Telegram,
     path: PathBuf,
     choices: Choices,
@@ -129,9 +144,18 @@ impl Bot {
             base: format!("https://api.telegram.org/bot{token}"),
             http: Client::builder().timeout(Duration::from_secs(70)).build()?,
         };
+        let (events, inbox) = std::sync::mpsc::channel();
         Ok(Self {
             index,
-            geo,
+            geo: std::sync::Arc::new(geo),
+            runtime: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()?,
+            events,
+            inbox,
+            jobs: HashMap::new(),
+            next_job: 0,
             tg,
             path,
             choices,
@@ -141,32 +165,74 @@ impl Bot {
         })
     }
     pub fn run(&mut self) {
-        let mut offset = 0;
-        let mut ready = false;
-        loop {
-            let updates: Vec<Update> = match self
-                .tg
-                .request("getUpdates", json!({"timeout":60,"offset":offset}))
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("getUpdates: {e}");
-                    std::thread::sleep(Duration::from_secs(2));
+        let tg = self.tg.clone();
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let mut offset = 0;
+            let mut ready = false;
+            loop {
+                let updates: Vec<Update> =
+                    match tg.request("getUpdates", json!({"timeout":60,"offset":offset})) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("getUpdates: {e}");
+                            std::thread::sleep(Duration::from_secs(2));
+                            continue;
+                        }
+                    };
+                if !ready {
+                    eprintln!("Telegram long polling ready");
+                    ready = true;
+                }
+                if let Some(last) = updates.last() {
+                    offset = last.update_id + 1;
+                } else {
                     continue;
                 }
-            };
-            if !ready {
-                eprintln!("Telegram long polling ready");
-                ready = true;
+                // Confirm the batch with Telegram only after processing all its commands.
+                let (ack, done) = std::sync::mpsc::channel();
+                if events.send(Event::Updates(updates, ack)).is_err() || done.recv().is_err() {
+                    break;
+                }
             }
-            for u in updates {
-                offset = u.update_id + 1;
-                if let Some(m) = u.message {
-                    if let Err(e) = self.handle(m) {
-                        eprintln!("handle message: {e}");
+        });
+        while let Ok(event) = self.inbox.recv() {
+            self.dispatch(event);
+        }
+    }
+    fn dispatch(&mut self, event: Event) {
+        match event {
+            Event::Updates(updates, ack) => {
+                for u in updates {
+                    if let Some(m) = u.message {
+                        if let Err(e) = self.handle(m) {
+                            eprintln!("handle message: {e}");
+                        }
+                    }
+                }
+                let _ = ack.send(());
+            }
+            Event::Sorted {
+                user,
+                chat,
+                id,
+                results,
+            } => {
+                if self.jobs.get(&user).is_some_and(|p| p.0 == id) {
+                    self.jobs.remove(&user);
+                    if let Err(e) = self.finish_sort(chat, user, results) {
+                        eprintln!("sort reply: {e}");
                     }
                 }
             }
+        }
+    }
+    fn stop_sort(&mut self, user: i64) -> bool {
+        if let Some((_, job)) = self.jobs.remove(&user) {
+            job.abort();
+            true
+        } else {
+            false
         }
     }
     fn handle(&mut self, m: Message) -> Result<()> {
@@ -187,9 +253,10 @@ impl Bot {
             "/start" => self.tg.text(chat, START),
             "/help" => self.tg.text(chat, HELP),
             "/cities" => self.tg.text(chat, CITIES),
-            "/cityname" if arg.is_empty() => self
-                .tg
-                .text(chat, "Напиши название после команды, например /cityname Москва или /cityname Зеленог."),
+            "/cityname" if arg.is_empty() => self.tg.text(
+                chat,
+                "Напиши название после команды, например /cityname Москва или /cityname Зеленог.",
+            ),
             "/cityname" => self.suggest(chat, arg),
             "/city" => self.add(chat, user, arg),
             "/street" => self.street_filter(chat, user, arg),
@@ -214,15 +281,28 @@ impl Bot {
                 if storage::save(&self.path, &next).is_err() {
                     return self.tg.text(chat, "Не удалось очистить список городов.");
                 }
+                self.stop_sort(user);
                 self.choices = next;
                 self.sessions.remove(&user);
                 self.tg.text(chat, "Список выбранных городов очищен. Чтобы начать снова, отправь /cityname Москва или укажи свой город.")
             }
+            "/cancel" => {
+                let msg = if self.stop_sort(user) {
+                    "Поиск координат отменён. Список адресов сохранён."
+                } else {
+                    "Поиск координат сейчас не запущен."
+                };
+                self.tg.text(chat, msg)
+            }
             "/more" => self.page(chat, user, ""),
             "/loc" => self.tg.location_prompt(chat, 1),
             "/sortdistance" => self.sort(chat, user, false),
-            _ if text.starts_with('/') => self.tg.text(chat, "Такой команды нет. /help покажет примеры."),
-            _ if !self.choices.contains_key(&user) && Formula::parse(text).is_ok() => self.tg.text(chat, FIRST_CITY),
+            _ if text.starts_with('/') => self
+                .tg
+                .text(chat, "Такой команды нет. /help покажет примеры."),
+            _ if !self.choices.contains_key(&user) && Formula::parse(text).is_ok() => {
+                self.tg.text(chat, FIRST_CITY)
+            }
             _ if !self.choices.contains_key(&user) => self.suggest(chat, text),
             _ => self.formula(chat, user, text),
         }
@@ -296,6 +376,7 @@ impl Bot {
         if storage::save(&self.path, &next).is_err() {
             return self.tg.text(chat, "Не удалось сохранить выбор города");
         }
+        self.stop_sort(user);
         self.choices = next;
         self.sessions.remove(&user);
         self.tg.text(chat,&format!("Добавлено городов: {}.\nТеперь выбрано: {total}.\nПоиск будет идти по выбранным городам и их дочерним кодам.\nТеперь отправь формулу отдельным сообщением, например X2 или дом X3+1, корп. X5+3. /citylist покажет выбранные города.",total-before))
@@ -341,18 +422,28 @@ impl Bot {
             format!("Поиск по типам: {}.", kinds.join(", "))
         };
         storage::save(&self.filter_path, &next)?;
+        self.stop_sort(user);
         self.filters = next;
         if let Some(session) = self.sessions.get_mut(&user) {
             session.results.clear();
             session.offset = 0;
         }
-        self.tg.text(chat, &format!("{reply} Теперь отправь формулу, например X2."))
+        self.tg.text(
+            chat,
+            &format!("{reply} Теперь отправь формулу, например X2."),
+        )
     }
     fn formula(&mut self, chat: i64, user: i64, text: &str) -> Result<()> {
+        if ["дом с литерой", "с литерой", "дом с литерою"]
+            .contains(&text.trim().to_lowercase().as_str())
+        {
+            return self.tg.text(chat,"Укажи номер или формулу перед словами «с литерой». Например, дом 12 с литерой или дом X2+1 с литерой. Для конкретной буквы подойдёт 12А.");
+        }
         let f = match Formula::parse(text) {
             Ok(f) => f,
             Err(_) => return self.tg.text(chat, "Не удалось прочитать формулу. Введи только номер или выражение, например X2+1, 12/3 или дом X3+1, корп. X5+3. Ещё примеры — /help."),
         };
+        self.stop_sort(user);
         self.tg.text(
             chat,
             &format!(
@@ -398,9 +489,10 @@ impl Bot {
             .get_mut(&user)
             .filter(|s| !s.results.is_empty())
         else {
-            return self
-                .tg
-                .text(chat, "Пока нет списка адресов. Выбери город и отправь формулу, например X2.");
+            return self.tg.text(
+                chat,
+                "Пока нет списка адресов. Выбери город и отправь формулу, например X2.",
+            );
         };
         let total = s.results.len();
         if s.offset >= total {
@@ -446,24 +538,43 @@ impl Bot {
             return self.tg.text(chat,if auto{"Геопозиция сохранена. Теперь отправь формулу — результаты будут доступны для сортировки по расстоянию."}else{"Пока нет списка адресов. Выбери город и отправь формулу, например X2."});
         }
         let mut sorted = s.results.clone();
-        if let Err(e) = self.geo.sort(&mut sorted, origin) {
-            let label = if auto {
-                "Геопозиция сохранена, но отсортировать по расстоянию не удалось"
-            } else {
-                "Не удалось отсортировать по расстоянию"
-            };
-            return self.tg.text(chat, &format!("{label}: {e}"));
-        }
-        s.results = sorted;
-        s.offset = 0;
+        self.stop_sort(user);
         self.tg.text(
             chat,
-            if auto {
-                "Готово: результаты автоматически отсортированы по расстоянию."
-            } else {
-                "Готово: результаты отсортированы по расстоянию."
-            },
+            "Ищу координаты. Можно продолжать пользоваться ботом. /cancel остановит поиск.",
         )?;
+        self.next_job += 1;
+        let id = self.next_job;
+        let geo = self.geo.clone();
+        let events = self.events.clone();
+        let job = self.runtime.spawn(async move {
+            let results = geo.sort(&mut sorted, origin).await.map(|()| sorted);
+            let _ = events.send(Event::Sorted {
+                user,
+                chat,
+                id,
+                results,
+            });
+        });
+        self.jobs.insert(user, (id, job));
+        Ok(())
+    }
+    fn finish_sort(&mut self, chat: i64, user: i64, results: Result<Vec<Address>>) -> Result<()> {
+        let sorted = match results {
+            Ok(v) => v,
+            Err(e) => {
+                return self.tg.text(
+                    chat,
+                    &format!("Не удалось получить координаты: {e}. Повторить — /sortdistance."),
+                );
+            }
+        };
+        let Some(s) = self.sessions.get_mut(&user) else {
+            return Ok(());
+        };
+        s.results = sorted;
+        s.offset = 0;
+        self.tg.text(chat, "Адреса отсортированы по расстоянию.")?;
         if let Some((n, url)) = geo::map_link(&s.results) {
             self.tg
                 .text(chat, &format!("Карта ближайших точек ({n}):\n{url}"))?;
@@ -492,13 +603,13 @@ const HELP: &str = "С чего начать
 X2 — для улицы 9 Мая это Е в слове «Девятого», то есть дом 6.
 Дом X3+1, корп. X5+3 — для 5-го Донского проезда считаем по слову «Пятый». Т = 20, Й = 11. Получается дом 21, корпус 14.
 X2 / 3 — посчитать первую часть номера и найти дом с дробью 3. Можно ввести и готовый номер, например 12/3 или 12/3к2стр1.
-2*X1+1 — удвоить номер первой буквы и прибавить один. Для буквенного суффикса напиши X1 + \"б\".
+2*X1+1 — удвоить номер первой буквы и прибавить один. Дом X2+1 с литерой — найти все буквенные варианты номера. Например, запрос 12 с литерой вернёт 12А и 12Б, если они есть на улице. Для буквенного суффикса напиши X1 + \"б\".
 
 Как сузить список
 /street ул пер — искать только улицы и переулки. /street пр-д — только проезды, /street пр-кт — только проспекты. После выбора отправь формулу снова. /street все вернёт все типы.
 
-/more — следующая страница. /loc — отправить геопозицию и увидеть ближайшие результаты. /sortdistance — повторить сортировку.";
-const CITIES: &str = "Напиши /cityname Москва или часть названия, например /cityname Зеленог. Нажми кнопку с подходящим кодом. Можно добавить несколько городов по очереди. /citylist покажет, где будет искать бот.";
+/more — следующая страница. /loc — отправить геопозицию и увидеть ближайшие результаты. /sortdistance — повторить сортировку. /cancel — остановить поиск координат.";
+const CITIES: &str = "Напиши /cityname Москва или часть названия, например /cityname Зеленог. Нажми кнопку с подходящим кодом. Можно выбрать и ПГТ, например /cityname Кратово. Запрос /cityname раменский также покажет Раменское. Можно добавить несколько городов по очереди. /citylist покажет, где будет искать бот.";
 const FIRST_CITY: &str = "Сначала выбери город. Отправь /cityname Москва и нажми кнопку нужного города. Затем отправь формулу, например X2.";
 
 #[cfg(test)]
@@ -543,10 +654,12 @@ mod tests {
         fs::write(
             &overlay,
             serde_json::to_vec(
-                &json!({"regions":[{"code":"gar77-1","name":"Москва","socr":"г","streets":streets}]}),
+                &json!({"regions":[{"code":"gar77-1","name":"Москва","socr":"г","streets":streets},{"code":"gar50-2","name":"Раменское г","socr":"г","streets":[{"name":"Мира","type":"ул","houses":["1"]}]},{"code":"gar50-3","name":"Кратово дп","socr":"дп","streets":[{"name":"Мира","type":"ул","houses":["1"]}]}]}),
             )?,
         )?;
         let index = Index::load(temp.path(), Some(&overlay))?;
+        assert_eq!(index.city_search("раменский", 5)[0].0, "gar50-2");
+        assert_eq!(index.city_search("кратово", 5)[0].0, "gar50-3");
         let state = temp.path().join("state.json");
         fs::write(&state, r#"{"7":"gar77-1"}"#)?;
         let cache = temp.path().join("cache.json");
@@ -559,7 +672,28 @@ mod tests {
             })
             .collect();
         fs::write(&cache, serde_json::to_vec(&cache_data)?)?;
-        let geo = Geocoder::new(cache, "test".into(), String::new())?;
+        let stalled = TcpListener::bind("127.0.0.1:0")?;
+        let (entered, wait_request) = std::sync::mpsc::channel();
+        let (closed, wait_closed) = std::sync::mpsc::channel();
+        let mut geo = Geocoder::new(cache, "test".into(), String::new())?;
+        geo.set_test_endpoint(format!("http://{}", stalled.local_addr()?));
+        let stalled_server = thread::spawn(move || -> std::io::Result<()> {
+            let (mut client, _) = stalled.accept()?;
+            client.set_read_timeout(Some(Duration::from_secs(8)))?;
+            let mut reader = BufReader::new(&mut client);
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h)?;
+                if h == "\r\n" {
+                    break;
+                }
+            }
+            entered.send(()).unwrap();
+            let mut b = [0u8; 1];
+            let eof = reader.read(&mut b);
+            closed.send(matches!(eof, Ok(0)) || matches!(eof,Err(ref e) if e.kind()==std::io::ErrorKind::ConnectionReset)).unwrap();
+            Ok(())
+        });
         let mut app = Bot::new("unused", index, geo, state.clone())?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         app.tg.base = format!("http://{}", listener.local_addr()?);
@@ -633,7 +767,38 @@ mod tests {
                 longitude: 37.,
             }),
         )?;
+        let finished = app.inbox.recv_timeout(Duration::from_secs(5))?;
+        app.dispatch(finished);
         handle(&mut app, "/sortdistance", None)?;
+        handle(&mut app, "/cancel", None)?;
+        assert!(app.jobs.is_empty());
+        let cached = app.sessions[&7].results[0].clone();
+        let mut unknown = cached.clone();
+        unknown.house = "314159".into();
+        app.sessions.get_mut(&7).unwrap().results = vec![unknown];
+        app.sort(7, 7, false)?;
+        wait_request.recv_timeout(Duration::from_secs(5))?;
+        // A second player can use commands and even finish a cached geocode while the first HTTP request is stuck.
+        app.handle(Message {
+            chat: Peer { id: 8 },
+            from: Some(Peer { id: 8 }),
+            text: "/help".into(),
+            location: None,
+        })?;
+        let second = app.sessions.entry(8).or_default();
+        second.results = vec![cached];
+        second.location = Some((55., 37.));
+        app.sort(8, 8, false)?;
+        while app.jobs.contains_key(&8) {
+            let ev = app.inbox.recv_timeout(Duration::from_secs(5))?;
+            app.dispatch(ev);
+        }
+        assert!(app.jobs.contains_key(&7));
+        handle(&mut app, "/cancel", None)?;
+        assert!(wait_closed.recv_timeout(Duration::from_secs(4))?);
+        stalled_server.join().unwrap()?;
+        assert!(app.jobs.is_empty());
+        assert_eq!(app.sessions[&7].results[0].house, "314159");
         handle(&mut app, "/street ул", None)?;
         assert_eq!(storage::choices(&app.filter_path)?[&7], ["улица"]);
         handle(&mut app, "/street нет-такого", None)?;
@@ -670,9 +835,23 @@ mod tests {
                 .any(|b| b["text"].as_str().unwrap().contains("(0.0 км)"))
         );
         for example in ["/city 77000000000", "12/3к2стр1", "Пятый", "/street все"] {
-            assert!(bodies.iter().any(|b| b["text"].as_str().is_some_and(|s| s.contains(example))));
+            assert!(
+                bodies
+                    .iter()
+                    .any(|b| b["text"].as_str().is_some_and(|s| s.contains(example)))
+            );
         }
-        assert!(bodies.iter().all(|b| b["chat_id"] == 7));
+        assert!(
+            bodies
+                .iter()
+                .all(|b| b["chat_id"] == 7 || b["chat_id"] == 8)
+        );
+        assert!(bodies.iter().any(|b| {
+            b["chat_id"] == 8
+                && b["text"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Карта ближайших"))
+        }));
         drop(bodies);
         let (_, address) = app.tg.base.split_once("//").unwrap();
         std::net::TcpStream::connect(address)?.write_all(b"GET /done HTTP/1.0\r\n\r\n")?;

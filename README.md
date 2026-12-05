@@ -41,6 +41,10 @@ The letter sequence uses Russian spoken street names and includes **ё**. It exc
 
 Use `/street ул пер` to select multiple types, `/street` for current settings, or `/street все` to clear. The choice is saved per Telegram user. `пр` includes both проезд and проспект. Use `пр-д` or `пр-кт` for a single type. For CLI queries, set `ONESHOT_STREET_TYPES`.
 
+Players can select urban-type settlements such as Кратово through `/cityname Кратово`. `/cityname раменский` also finds the city Раменское. For an unspecified house letter, send `дом X2+1 с литерой`. To request a particular letter use `12А` or `12, литера А`.
+
+Distance sorting runs in the background. `/cancel` stops the current player's geocoding request and keeps their search results.
+
 ## KLADR source and parsing
 
 Official source format:

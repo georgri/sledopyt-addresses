@@ -1,8 +1,9 @@
 use crate::{index::Address, storage};
 use anyhow::{Context, Result};
-use reqwest::blocking::Client;
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::sync::Mutex;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -23,8 +24,9 @@ pub struct Geocoder {
     http: Client,
     email: String,
     path: PathBuf,
-    cache: HashMap<String, Entry>,
-    next: Instant,
+    cache: Mutex<HashMap<String, Entry>>,
+    next: tokio::sync::Mutex<Instant>,
+    endpoint: String,
 }
 impl Geocoder {
     pub fn new(path: PathBuf, agent: String, email: String) -> Result<Self> {
@@ -35,25 +37,36 @@ impl Geocoder {
         Ok(Self {
             http,
             email,
-            cache: storage::read(&path)?,
+            cache: Mutex::new(storage::read(&path)?),
             path,
-            next: Instant::now(),
+            next: tokio::sync::Mutex::new(Instant::now()),
+            endpoint: "https://nominatim.openstreetmap.org/search".into(),
         })
     }
-    fn lookup(&mut self, query: &str) -> Result<Option<(f64, f64)>> {
+    #[cfg(test)]
+    pub(crate) fn set_test_endpoint(&mut self, endpoint: String) {
+        self.endpoint = endpoint;
+    }
+    async fn lookup(&self, query: &str) -> Result<Option<(f64, f64)>> {
         let key = query
             .to_lowercase()
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        if let Some(e) = self.cache.get(&key) {
+        if let Some(e) = self.cache.lock().unwrap().get(&key) {
             return Ok(e.found.then_some((e.coord.lat, e.coord.lon)));
         }
-        std::thread::sleep(self.next.saturating_duration_since(Instant::now()));
-        self.next = Instant::now() + Duration::from_secs(1);
+        // The provider accepts one request at a time. An aborted task releases this guard,
+        // including while it waits on the HTTP response. Cache hits bypass the provider queue.
+        let mut next = self.next.lock().await;
+        if let Some(e) = self.cache.lock().unwrap().get(&key) {
+            return Ok(e.found.then_some((e.coord.lat, e.coord.lon)));
+        }
+        tokio::time::sleep_until((*next).into()).await;
+        *next = Instant::now() + Duration::from_secs(1);
         let mut req = self
             .http
-            .get("https://nominatim.openstreetmap.org/search")
+            .get(&self.endpoint)
             .header("Accept", "application/json")
             .query(&[
                 ("q", query),
@@ -71,10 +84,12 @@ impl Geocoder {
         }
         let hits: Vec<Hit> = req
             .send()
+            .await
             .map_err(|e| e.without_url())?
             .error_for_status()
             .map_err(|e| e.without_url())?
-            .json()?;
+            .json()
+            .await?;
         let pos = hits
             .first()
             .map(|h| -> Result<_> { Ok((h.lat.parse::<f64>()?, h.lon.parse::<f64>()?)) })
@@ -83,15 +98,16 @@ impl Geocoder {
             found: pos.is_some(),
             coord: pos.map(|(lat, lon)| Coord { lat, lon }).unwrap_or_default(),
         };
-        self.cache.insert(key, entry);
-        storage::save(&self.path, &self.cache).context("saving geocode cache")?;
+        let mut cache = self.cache.lock().unwrap();
+        cache.insert(key, entry);
+        storage::save(&self.path, &*cache).context("saving geocode cache")?;
         Ok(pos)
     }
-    pub fn sort(&mut self, items: &mut [Address], origin: (f64, f64)) -> Result<()> {
+    pub async fn sort(&self, items: &mut [Address], origin: (f64, f64)) -> Result<()> {
         for item in &mut *items {
             let mut found = None;
             for query in queries(item) {
-                if let Some(c) = self.lookup(&query)? {
+                if let Some(c) = self.lookup(&query).await? {
                     found = Some(c);
                     break;
                 }

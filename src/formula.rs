@@ -149,7 +149,7 @@ fn operand(s: &str, marker: &str) -> Result<Operand> {
         .unwrap_or(s);
     if marker == "лит" {
         let v = s.trim_matches(['"', '“', '”', '\'']).to_lowercase();
-        if v.chars().count() == 1 && v.chars().all(char::is_alphabetic) {
+        if v == "*" || (v.chars().count() == 1 && v.chars().all(char::is_alphabetic)) {
             return Ok(Operand::Letter(v));
         }
     }
@@ -165,6 +165,12 @@ fn operand(s: &str, marker: &str) -> Result<Operand> {
 impl Formula {
     pub fn parse(raw: &str) -> Result<Self> {
         let lower = raw.trim().trim_end_matches(['.', ';']).to_lowercase();
+        let lower = lower
+            .replace("с литерой", "литера")
+            .replace("с литерою", "литера");
+        static ANY_LETTER: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)(?:литера|лит\.?)\s*(,|$)").unwrap());
+        let lower = ANY_LETTER.replace_all(&lower, "литера *$1");
         let text = lower
             .strip_prefix("дом")
             .or_else(|| lower.strip_prefix("д."))

@@ -48,6 +48,7 @@ pub struct Address {
 pub struct Index {
     pub cities: BTreeMap<String, City>,
     dictionary: HashMap<Box<str>, u32>,
+    letter_houses: HashMap<String, Vec<(u32, String, String)>>,
     suggestions: Vec<(String, String)>,
     types: HashMap<String, u16>,
 }
@@ -96,14 +97,41 @@ fn add_houses(raw: &str, corpus: &str, dict: &mut HashMap<Box<str>, u32>, ids: &
     }
 }
 pub fn prefix(code: &str) -> &str {
-    let p = code.trim_end_matches('0');
-    if p.is_empty() { code } else { p }
+    if code.len() != 11 || !code.bytes().all(|c| c.is_ascii_digit()) {
+        return code;
+    }
+    for end in [2, 5, 8] {
+        if code[end..].bytes().all(|b| b == b'0') {
+            return &code[..end];
+        }
+    }
+    code
 }
 pub fn searchable(kind: &str) -> bool {
     let s = kind.trim().to_lowercase().replace(['.', ' ', '-', '_'], "");
     matches!(
         s.as_str(),
         "г" | "город"
+            | "пгт"
+            | "рп"
+            | "дп"
+            | "кп"
+            | "гп"
+            | "п"
+            | "д"
+            | "с"
+            | "поселок"
+            | "посёлок"
+            | "село"
+            | "деревня"
+            | "рабочийпоселок"
+            | "рабочийпосёлок"
+            | "дачныйпоселок"
+            | "дачныйпосёлок"
+            | "курортныйпоселок"
+            | "курортныйпосёлок"
+            | "поселокгородскоготипа"
+            | "посёлокгородскоготипа"
             | "рн"
             | "район"
             | "окр"
@@ -119,6 +147,7 @@ pub fn searchable(kind: &str) -> bool {
 }
 fn normalize(s: &str) -> String {
     s.to_lowercase()
+        .replace('ё', "е")
         .chars()
         .filter(|c| c.is_alphanumeric() || *c == ' ')
         .collect::<String>()
@@ -292,7 +321,19 @@ impl Index {
             .into_iter()
             .map(|(code, city)| (code.clone(), normalize(&city.name)))
             .collect();
+        idx.index_house_letters();
         Ok(idx)
+    }
+    fn index_house_letters(&mut self) {
+        for (original, &id) in &self.dictionary {
+            if let Some((pattern, letter)) = crate::house::letter_key(original) {
+                self.letter_houses.entry(pattern).or_default().push((
+                    id,
+                    original.to_string(),
+                    letter,
+                ));
+            }
+        }
     }
     fn merge(&mut self, overlay: Overlay) {
         for region in overlay.regions {
@@ -356,11 +397,41 @@ impl Index {
             return vec![];
         }
         let tokens: Vec<_> = q.split_whitespace().collect();
-        self.suggestions
+        let roots: Vec<_> = tokens
             .iter()
-            .filter(|(_, n)| tokens.iter().all(|s| n.contains(s)))
+            .map(|t| {
+                ["ий", "ый", "ая", "ое", "ые", "ой"]
+                    .iter()
+                    .find_map(|ending| t.strip_suffix(ending))
+                    .filter(|root| root.chars().count() >= 5)
+                    .unwrap_or(t)
+            })
+            .collect();
+        let mut matches: Vec<_> = self
+            .suggestions
+            .iter()
+            .filter_map(|(code, n)| {
+                if !roots.iter().all(|root| n.contains(root)) {
+                    return None;
+                }
+                let whole = n.split_whitespace().next().unwrap_or("");
+                let rank = if whole == q {
+                    0
+                } else if roots.len() == 1 && whole.starts_with(roots[0]) {
+                    1
+                } else if tokens.iter().all(|t| n.contains(t)) {
+                    2
+                } else {
+                    3
+                };
+                Some((rank, code))
+            })
+            .collect();
+        matches.sort_by_key(|(rank, _)| *rank);
+        matches
+            .into_iter()
             .take(if limit == 0 { usize::MAX } else { limit })
-            .map(|(code, _)| (code.as_str(), &self.cities[code]))
+            .map(|(_, code)| (code.as_str(), &self.cities[code]))
             .collect()
     }
     pub fn known_type(&self, kind: &str) -> bool {
@@ -393,7 +464,9 @@ impl Index {
             if !k.starts_with(p) {
                 break;
             }
-            if !c.kind.is_empty() && !searchable(&c.kind) {
+            if (code.starts_with("gar") && k.as_str() != code)
+                || (!c.kind.is_empty() && !searchable(&c.kind))
+            {
                 continue;
             }
             for street in &c.streets {
@@ -403,24 +476,34 @@ impl Index {
                 let Some(house) = formula.house(&street.letters) else {
                     continue;
                 };
-                let Some(id) = self.dictionary.get(house.as_str()) else {
-                    continue;
+                let mut record = |id: u32, label: &str| {
+                    if street.houses.binary_search(&id).is_ok()
+                        && seen.insert((
+                            c.name.to_lowercase(),
+                            street.display.to_lowercase(),
+                            label.to_owned(),
+                        ))
+                    {
+                        out.push(Address {
+                            city: c.name.clone(),
+                            street: street.display.to_string(),
+                            house: label.to_owned(),
+                            km: None,
+                            location: None,
+                        });
+                    }
+                    limit > 0 && out.len() == limit
                 };
-                if street.houses.binary_search(id).is_ok()
-                    && seen.insert((
-                        c.name.to_lowercase(),
-                        street.display.to_lowercase(),
-                        house.clone(),
-                    ))
-                {
-                    out.push(Address {
-                        city: c.name.clone(),
-                        street: street.display.to_string(),
-                        house,
-                        km: None,
-                        location: None,
-                    });
-                    if limit > 0 && out.len() == limit {
+                if let Some((pattern, wanted)) = crate::house::letter_key(&house) {
+                    if let Some(variants) = self.letter_houses.get(&pattern) {
+                        for (id, label, letter) in variants {
+                            if (wanted == "*" || &wanted == letter) && record(*id, label) {
+                                break 'outer;
+                            }
+                        }
+                    }
+                } else if let Some(&id) = self.dictionary.get(house.as_str()) {
+                    if record(id, &house) {
                         break 'outer;
                     }
                 }
@@ -445,7 +528,7 @@ mod tests {
         for (name, kind, houses) in [
             ("5-й Донской", "проезд", "21к14,21стр14,21к14А"),
             ("5-й Донской", "пр-кт", "21к14"),
-            ("9 Мая", "ул.", "6/7,6/7к2стр1"),
+            ("9 Мая", "ул.", "6/7,6/7к2стр1,6а,6литб,6ак14,6к14"),
         ] {
             let mut s = Street::new(name, kind, &mut idx.types);
             add_houses(
@@ -458,6 +541,7 @@ mod tests {
             city.streets.push(s);
         }
         idx.cities.insert("77000000000".into(), city);
+        idx.index_house_letters();
         let matches = |expr: &str, kind: &str| {
             idx.find_filtered(
                 "77000000000",
@@ -474,6 +558,16 @@ mod tests {
         assert!(matches("21к14", "ул").is_empty());
         assert_eq!(matches("X2 / 7", "ул")[0].house, "6/7");
         assert!(matches("7", "ул").is_empty());
+        assert_eq!(matches("дом X2 с литерой", "ул").len(), 2);
+        assert_eq!(matches("6, литера А", "ул")[0].house, "6а");
+        assert_eq!(matches("6, литера A", "ул")[0].house, "6а");
+        assert_eq!(matches("6 с литерой, корпус 14", "ул")[0].house, "6ак14");
+        assert_eq!(matches("6Б", "ул")[0].house, "6литб");
+        assert_eq!(prefix("50000060000"), "50000060");
+        assert_eq!(prefix("gar77-120"), "gar77-120");
+        for kind in ["пгт", "рп", "дп", "кп", "рабочий посёлок"] {
+            assert!(searchable(kind));
+        }
         assert_eq!(
             matches("6/7, корпус 2, строение 1", "улица")[0].house,
             "6/7к2стр1"
