@@ -6,6 +6,7 @@ use anyhow::{Result, bail, ensure};
 pub(crate) enum Expr {
     Number(i64),
     Letter(usize),
+    Length,
     Minus(Box<Expr>),
     Binary(char, Box<Expr>, Box<Expr>),
 }
@@ -55,19 +56,22 @@ impl Expr {
         ensure!(p.pos == p.input.len(), "unexpected token");
         Ok(node)
     }
-    fn value(&self, letters: &[u8]) -> Option<Ratio> {
+    fn value(&self, letters: &[u8], count: usize) -> Option<Ratio> {
         match self {
+            Self::Length => Some(Ratio(i128::try_from(count).ok()?, 1)),
             Self::Number(n) => Some(Ratio(i128::from(*n), 1)),
             Self::Letter(i) => Some(Ratio(i128::from(*letters.get(*i)?), 1)),
             Self::Minus(x) => {
-                let Ratio(a, b) = x.value(letters)?;
+                let Ratio(a, b) = x.value(letters, count)?;
                 Some(Ratio(a.checked_neg()?, b))
             }
-            Self::Binary(op, l, r) => l.value(letters)?.apply(*op, r.value(letters)?),
+            Self::Binary(op, l, r) => l
+                .value(letters, count)?
+                .apply(*op, r.value(letters, count)?),
         }
     }
-    pub(crate) fn positive(&self, letters: &[u8]) -> Option<i64> {
-        let Ratio(a, b) = self.value(letters)?;
+    pub(crate) fn positive(&self, letters: &[u8], count: usize) -> Option<i64> {
+        let Ratio(a, b) = self.value(letters, count)?;
         (b == 1 && a > 0).then(|| i64::try_from(a).ok()).flatten()
     }
 }
@@ -102,6 +106,10 @@ impl Parser<'_> {
                 ensure!(self.peek() == b')', "missing closing parenthesis");
                 self.pos += 1;
                 x
+            }
+            b'n' => {
+                self.pos += 1;
+                Expr::Length
             }
             b'x' => {
                 self.pos += 1;

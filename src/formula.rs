@@ -40,8 +40,8 @@ impl NumberExpr {
             )
         } else if let Some((at, suffix)) = text.char_indices().last().filter(|(at, c)| {
             c.is_alphabetic()
-                && *c != 'x'
-                && text[..*at].ends_with(|p: char| p.is_ascii_digit() || p == ')')
+                && !matches!(c, 'x' | 'n')
+                && text[..*at].ends_with(|p: char| p.is_ascii_digit() || matches!(p, ')' | 'n'))
         }) {
             (&text[..at], suffix.to_lowercase().collect())
         } else {
@@ -49,8 +49,8 @@ impl NumberExpr {
         };
         ensure!(!expr.is_empty(), "formula has no numeric part");
         ensure!(expr.len() <= 256, "expression is too long");
-        static IMPLICIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([0-9])x").unwrap());
-        let expanded = IMPLICIT.replace_all(expr, "${1}*x");
+        static IMPLICIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([0-9])([xn])").unwrap());
+        let expanded = IMPLICIT.replace_all(expr, "${1}*${2}");
         let expr = expanded.as_ref();
         let linear = (|| -> Result<_> {
             let mut constant = 0i64;
@@ -139,9 +139,9 @@ impl NumberExpr {
         })
     }
 
-    pub fn house(&self, letters: &[u8]) -> Option<String> {
+    fn house(&self, letters: &[u8], count: usize) -> Option<String> {
         if let Some(expr) = &self.expression {
-            return Some(format!("{}{}", expr.positive(letters)?, self.suffix));
+            return Some(format!("{}{}", expr.positive(letters, count)?, self.suffix));
         }
         let mut n = self.constant;
         for (&index, &coefficient) in &self.coefficients {
@@ -151,21 +151,30 @@ impl NumberExpr {
     }
 }
 
+pub struct StreetName {
+    positions: Box<[u8]>,
+    count: usize,
+}
+
 pub fn letters(name: &str, kind: &str) -> Box<[u8]> {
+    street_name(name, kind).positions
+}
+
+pub fn street_name(name: &str, kind: &str) -> StreetName {
     // KLADR omits the dots in some street names. These word forms have an
     // attested reading; replacing every е would change other names.
     let spoken = crate::numerals::spoken(name, kind).to_lowercase();
     static UNDOTTED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:зеленая|зеленый|зеленое|черноозерский|барашевский)\b").unwrap()
     });
-    UNDOTTED
-        .replace_all(&spoken, |m: &regex::Captures| match &m[0] {
-            "зеленая" => "зелёная",
-            "зеленый" => "зелёный",
-            "зеленое" => "зелёное",
-            "черноозерский" => "чёрноозёрский",
-            _ => "барашёвский",
-        })
+    let spoken = UNDOTTED.replace_all(&spoken, |m: &regex::Captures| match &m[0] {
+        "зеленая" => "зелёная",
+        "зеленый" => "зелёный",
+        "зеленое" => "зелёное",
+        "черноозерский" => "чёрноозёрский",
+        _ => "барашёвский",
+    });
+    let positions = spoken
         .chars()
         .filter_map(|c| match c {
             'а'..='е' => Some((c as u32 - 'а' as u32 + 1) as u8),
@@ -173,7 +182,11 @@ pub fn letters(name: &str, kind: &str) -> Box<[u8]> {
             'ж'..='я' => Some((c as u32 - 'а' as u32 + 2) as u8),
             _ => None,
         })
-        .collect()
+        .collect();
+    StreetName {
+        positions,
+        count: spoken.chars().filter(|c| c.is_alphabetic()).count(),
+    }
 }
 
 static PART: LazyLock<Regex> = LazyLock::new(|| {
@@ -186,7 +199,8 @@ static LITERAL_SUFFIX: LazyLock<Regex> =
 pub struct Formula {
     base: Option<NumberExpr>,
     pub(crate) largest_even_corpus: bool,
-    source_letters: Option<Box<[u8]>>,
+    pub(crate) multiple: bool,
+    source_letters: Option<StreetName>,
     registry_kind: &'static str,
     parts: Vec<(&'static str, Operand)>,
     pub normalized: String,
@@ -194,6 +208,7 @@ pub struct Formula {
 enum Operand {
     Expr(NumberExpr),
     Letter(String),
+    AlphabetLetter(NumberExpr),
 }
 
 fn operand(s: &str, marker: &str) -> Result<Operand> {
@@ -203,12 +218,22 @@ fn operand(s: &str, marker: &str) -> Result<Operand> {
     }
     if marker == "лит" {
         let v = s.trim_matches(['"', '“', '”', '\'']).to_lowercase();
-        if v == "*" || (v.chars().count() == 1 && v.chars().all(char::is_alphabetic)) {
+        if v == "*"
+            || (v.chars().count() == 1
+                && v.chars().all(char::is_alphabetic)
+                && (v != "n" || s != "n"))
+        {
             return Ok(Operand::Letter(v));
         }
+        let letter = NumberExpr::parse(s)?;
+        ensure!(
+            letter.suffix.is_empty(),
+            "expected an alphabet position for the letter"
+        );
+        return Ok(Operand::AlphabetLetter(letter));
     }
     let expanded;
-    let s = if let Some(c) = LITERAL_SUFFIX.captures(s) {
+    let s = if let Some(c) = LITERAL_SUFFIX.captures(s).filter(|c| &c[2] != "n") {
         expanded = format!("{} + \"{}\"", &c[1], &c[2]);
         &expanded
     } else {
@@ -223,16 +248,19 @@ impl Formula {
             .split_once('→')
             .or_else(|| raw.split_once("->"))
             .map_or((None, raw), |(name, expr)| (Some(name.trim()), expr));
-        let source_letters = source.map(|name| letters(name, ""));
+        let source_letters = source.map(|name| street_name(name, ""));
         ensure!(
-            source_letters.as_ref().is_none_or(|v| !v.is_empty()),
+            source_letters.as_ref().is_none_or(|v| v.count > 0),
             "empty source name"
         );
         let lower = raw.trim().trim_end_matches(['.', ';']).to_lowercase();
         // A written «дробь» marks the address separator. Other slashes in
         // the same expression denote arithmetic division.
-        let lower = if lower.contains("дробь") {
-            lower.replace('/', ":").replace("дробь", "/")
+        static WRITTEN_SLASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bдробь\b").unwrap());
+        let lower = if WRITTEN_SLASH.is_match(&lower) {
+            WRITTEN_SLASH
+                .replace_all(&lower.replace('/', ":"), "/")
+                .into_owned()
         } else {
             lower
         };
@@ -249,8 +277,14 @@ impl Formula {
         } else {
             lower
         };
+        static FRACTION: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\(\s*с\s+дробью\s*\)|с\s+дробью\b|с\s+дробным\s+номером\b").unwrap()
+        });
+        static ANY_CORPUS: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"с\s+номером\s+корпуса\s*(,|$)").unwrap());
+        let lower = FRACTION.replace_all(&lower, "/*");
+        let lower = ANY_CORPUS.replace_all(&lower, "корпус *$1");
         let lower = lower
-            .replace("с дробным номером", "/*")
             .replace("с номером корпуса", "корпус")
             .replace("с литерой", "литера")
             .replace("с литерою", "литера");
@@ -263,6 +297,8 @@ impl Formula {
             .or_else(|| body.strip_prefix("д."))
             .unwrap_or(body)
             .trim();
+        let multiple = text.starts_with("кратно ");
+        let text = text.strip_prefix("кратно ").unwrap_or(text).trim_start();
         let mut segments = Vec::new();
         let mut start = 0;
         let mut marker = "";
@@ -286,7 +322,7 @@ impl Formula {
             if before.ends_with(['"', '“', '”', '\''])
                 || (matches!(mat.as_str(), "к" | "с")
                     && after.trim().chars().next().is_none_or(|c| {
-                        !c.is_ascii_digit() && !matches!(c, 'x' | 'х' | '+' | '-' | '(' | '*')
+                        !c.is_ascii_digit() && !matches!(c, 'n' | 'x' | 'х' | '+' | '-' | '(' | '*')
                     }))
             {
                 continue;
@@ -311,6 +347,10 @@ impl Formula {
             };
             Some(expr)
         };
+        ensure!(
+            !multiple || base.as_ref().is_some_and(|e| e.suffix.is_empty()),
+            "expected a numeric divisor after кратно"
+        );
         let mut normalized = base
             .as_ref()
             .map_or_else(|| "*".to_string(), |e| e.normalized.clone());
@@ -318,7 +358,7 @@ impl Formula {
         for &(marker, s) in &segments[1..] {
             let value = operand(s, marker)?;
             let n = match &value {
-                Operand::Expr(e) => &e.normalized,
+                Operand::Expr(e) | Operand::AlphabetLetter(e) => &e.normalized,
                 Operand::Letter(l) => l,
             };
             let label = match marker {
@@ -339,6 +379,9 @@ impl Formula {
                     .any(|(_, v)| !matches!(v, Operand::Letter(l) if l=="*")),
             "at least one component must be specified"
         );
+        if multiple {
+            normalized = format!("кратно {normalized}");
+        }
         if !registry_kind.is_empty() {
             normalized = format!("{registry_kind} {normalized}");
         }
@@ -349,6 +392,7 @@ impl Formula {
             normalized = format!("{name} → {normalized}");
         }
         Ok(Self {
+            multiple,
             largest_even_corpus,
             registry_kind,
             source_letters,
@@ -358,9 +402,18 @@ impl Formula {
         })
     }
     pub fn house(&self, letters: &[u8]) -> Option<String> {
-        let letters = self.source_letters.as_deref().unwrap_or(letters);
+        self.evaluate(letters, letters.len())
+    }
+    pub fn house_for(&self, name: &StreetName) -> Option<String> {
+        self.evaluate(&name.positions, name.count)
+    }
+    fn evaluate(&self, letters: &[u8], count: usize) -> Option<String> {
+        let (letters, count) = self
+            .source_letters
+            .as_ref()
+            .map_or((letters, count), |n| (n.positions.as_ref(), n.count));
         let mut addr = if let Some(b) = &self.base {
-            b.house(letters)?
+            b.house(letters, count)?
         } else {
             "*".to_owned()
         };
@@ -368,8 +421,16 @@ impl Formula {
         for (marker, v) in &self.parts {
             addr.push_str(marker);
             match v {
-                Operand::Expr(e) => addr.push_str(&e.house(letters)?),
+                Operand::Expr(e) => addr.push_str(&e.house(letters, count)?),
                 Operand::Letter(l) => addr.push_str(l),
+                Operand::AlphabetLetter(expr) => {
+                    let position = expr.house(letters, count)?.parse::<usize>().ok()?;
+                    addr.push(
+                        "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
+                            .chars()
+                            .nth(position.checked_sub(1)?)?,
+                    );
+                }
             }
         }
         Some(addr)
@@ -378,6 +439,30 @@ impl Formula {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn length_uses_the_spoken_name() {
+        for (name, kind, query, expected) in [
+            ("Донская", "ул", "N", "7"),
+            ("Донская", "ул", "n − 1", "6"),
+            ("9 Мая", "ул", "N", "11"),
+            ("5-й Донской", "проезд", "2N", "24"),
+            ("Сине-Жёлтая", "ул", "(N + X1+1):2, корп. N-9", "15к1"),
+            ("АБ-III", "ул", "N, стр. N-3", "5стр2"),
+            ("АБ", "ул", "Чкалов → X1+N", "31"),
+            ("АБ", "ул", "12/N", "12/2"),
+            ("АБ", "ул", "12кN", "12к2"),
+        ] {
+            assert_eq!(
+                Formula::parse(query)
+                    .unwrap()
+                    .house_for(&street_name(name, kind))
+                    .as_deref(),
+                Some(expected),
+                "{name} {query}"
+            );
+        }
+        assert!(Formula::parse("NN").is_err());
+    }
     #[test]
     fn arithmetic_and_address_division() {
         let v = [17, 18, 12, 4, 15, 3];

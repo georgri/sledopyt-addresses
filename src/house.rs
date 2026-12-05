@@ -167,7 +167,7 @@ impl Parts {
 
     // 0 = full, 1 = a fractional address by its numerator,
     // 2 = the registry only has a more specific corpus/building.
-    pub(crate) fn match_rank(&self, candidate: &Self) -> Option<u8> {
+    pub(crate) fn match_rank(&self, candidate: &Self, multiple: bool) -> Option<u8> {
         fn fits(want: &str, value: &str) -> bool {
             if want == "*" {
                 !value.is_empty()
@@ -175,8 +175,15 @@ impl Parts {
                 want == value
             }
         }
+        let base_matches = if multiple {
+            let divisor = self.base.parse::<u64>().ok()?;
+            let number = candidate.base.parse::<u64>().ok()?;
+            number > 0 && number.checked_rem(divisor) == Some(0)
+        } else {
+            fits(&self.base, &candidate.base)
+        };
         if (!self.kind.is_empty() && self.kind != candidate.kind)
-            || !fits(&self.base, &candidate.base)
+            || !base_matches
             || !fits(&self.letter, &candidate.letter)
         {
             return None;

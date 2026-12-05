@@ -1,6 +1,6 @@
 use crate::{
     dbf::{Tables, decode},
-    formula::{Formula, letters},
+    formula::{Formula, StreetName, street_name},
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -19,7 +19,7 @@ pub struct City {
 }
 struct Street {
     display: Box<str>,
-    letters: Box<[u8]>,
+    letters: StreetName,
     houses: Vec<u32>,
     kind: u16,
 }
@@ -30,7 +30,7 @@ impl Street {
         let kind_id = *types.entry(canonical).or_insert(next);
         Self {
             display: format!("{name} {kind}").trim().into(),
-            letters: letters(name, kind),
+            letters: street_name(name, kind),
             kind: kind_id,
             houses: Vec::new(),
         }
@@ -475,7 +475,7 @@ impl Index {
                 if !filter.is_empty() && !kinds.contains(&street.kind) {
                     continue;
                 }
-                let Some(house) = formula.house(&street.letters) else {
+                let Some(house) = formula.house_for(&street.letters) else {
                     continue;
                 };
                 let pattern = patterns
@@ -491,7 +491,7 @@ impl Index {
                         pattern
                             .as_ref()
                             .zip(p.as_ref())
-                            .and_then(|(want, actual)| want.match_rank(actual))
+                            .and_then(|(want, actual)| want.match_rank(actual, formula.multiple))
                     };
                     if let Some(rank) = rank {
                         matched.push((rank, id));
@@ -499,6 +499,7 @@ impl Index {
                 };
                 if let Some(bucket) = pattern
                     .as_ref()
+                    .filter(|_| !formula.multiple)
                     .and_then(|p| self.by_number.get(p.base()))
                     .filter(|ids| ids.len() < street.houses.len())
                 {
@@ -628,11 +629,24 @@ mod tests {
         let matches = |expr: &str, kind: &str| {
             idx.find_filtered(
                 "77000000000",
-                &Formula::parse(expr).unwrap(),
+                &Formula::parse(expr).unwrap_or_else(|e| panic!("{expr}: {e}")),
                 0,
                 &crate::street::parse(kind),
             )
         };
+        assert_eq!(matches("X2 (с дробью)", "ул")[0].house, "6/7");
+        assert_eq!(matches("X2 с дробью", "ул")[0].house, "6/7");
+        assert!(
+            matches("X2 с номером корпуса", "ул")
+                .iter()
+                .any(|a| a.house == "6к14")
+        );
+        assert_eq!(matches("АБ → кратно X2+1, литера X1", "ул")[0].house, "6а");
+        assert_eq!(matches("кратно 3, литера Б", "ул")[0].house, "6литб");
+        assert!(matches("кратно 4, литера Б", "ул").is_empty());
+        assert!(matches("А → кратно X1, литера X2", "ул").is_empty());
+        assert!(matches("кратно 0, литера Б", "ул").is_empty());
+        assert!(Formula::parse("кратно *, корпус 1").is_err());
         let found = matches("дом X3+1, корп. X5+3", "пр-д");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].house, "21к14");

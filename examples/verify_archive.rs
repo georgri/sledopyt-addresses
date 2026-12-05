@@ -3,7 +3,7 @@ use anyhow::Result;
 use serde::Deserialize;
 use serde_json::json;
 use sledopyt_addresses::{
-    formula::{Formula, letters},
+    formula::{Formula, street_name},
     index::Index,
     street::canonical,
 };
@@ -17,6 +17,7 @@ struct Query {
     city: String,
     formula: String,
     street: String,
+    target_city: Option<String>,
 }
 
 fn street_key(s: &str) -> (String, String) {
@@ -38,7 +39,15 @@ fn main() -> Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     for line in io::stdin().lock().lines() {
         let q: Query = serde_json::from_str(&line?)?;
-        let city = &index.cities[&q.city].name;
+        let target = q.target_city.as_ref().unwrap_or(&q.city);
+        let Some(city) = index.cities.get(target).map(|c| &c.name) else {
+            writeln!(out, r#"{{"error":"unknown target city"}}"#)?;
+            continue;
+        };
+        if !index.cities.contains_key(&q.city) {
+            writeln!(out, r#"{{"error":"unknown search area"}}"#)?;
+            continue;
+        }
         let result = match Formula::parse(&q.formula) {
             Err(e) => json!({"error":e.to_string()}),
             Ok(f) => {
@@ -51,7 +60,7 @@ fn main() -> Result<()> {
                     }
                 }
                 let (name, kind) = q.street.rsplit_once(' ').unwrap_or((&q.street, ""));
-                json!({"computed": f.house(&letters(name,kind)), "houses": on_street, "total":hits.len()})
+                json!({"computed": f.house_for(&street_name(name,kind)), "houses": on_street, "total":hits.len()})
             }
         };
         serde_json::to_writer(&mut out, &result)?;
