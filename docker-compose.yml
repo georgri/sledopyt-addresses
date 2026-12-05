@@ -3,12 +3,13 @@ services:
     build: .
     container_name: sledopyt-gar-bootstrap
     restart: on-failure
-    entrypoint: ["/usr/local/bin/gar-fetch"]
+    entrypoint: ["/bin/sh", "-ec"]
+    environment:
+      GAR_DATA_PATH: ${GAR_DATA_PATH:-/app/data/gar_overlay.json}
+      GAR_OVERLAY_REGIONS: ${GAR_OVERLAY_REGIONS:-77,78}
     command:
-      - -regions
-      - ${GAR_OVERLAY_REGIONS:-77,78}
-      - -out
-      - /app/data/gar_overlay.json
+      - |
+        test -s "$${GAR_DATA_PATH}" || exec /usr/local/bin/gar-fetch -regions "$${GAR_OVERLAY_REGIONS}" -out "$${GAR_DATA_PATH}"
     volumes:
       - ./data:/app/data
 

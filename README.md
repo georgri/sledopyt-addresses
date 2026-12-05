@@ -66,32 +66,11 @@ Then set `GAR_DATA_PATH` to this JSON file.
 
 `docker-compose` now runs GAR bootstrap automatically on deployment (default regions: `77,78`) and writes `/app/data/gar_overlay.json`.
 
-## In-memory structures and complexity
+## Address index
 
-To keep search fast and predictable:
+The Rust bot streams KLADR records from the three DBF files. It stores each distinct house label once and keeps a sorted list of numeric label IDs per street. Street letters and city search keys are prepared during loading. Formula searches visit the selected city's code range and check house IDs by binary search.
 
-- `AddressIndex.Cities map[string]*City`
-- `City.Streets []*Street`
-- `Street.Houses map[string]struct{}`
-- `Street.LetterValues []int` (precomputed Russian letter indices)
-
-Search steps for chosen city:
-
-1. Iterate streets once.
-2. Evaluate formula using precomputed `LetterValues`.
-3. Check existence of produced house number in `Houses` hash set.
-
-Complexity:
-
-- `O(S_city)` time where `S_city` is streets count in city.
-- House lookup is `O(1)` average due to hash set.
-- This is not worse than linear in number of city houses and usually significantly faster.
-
-Memory efficiency choices:
-
-- Keep only required fields from DBF rows.
-- Store house numbers as normalized lowercase strings.
-- Reuse city/street maps by code prefixes.
+The separate Go command `gar-fetch` prepares the GAR overlay for the scheduled updater. On startup, the bot reads the existing overlay, user selections (including legacy single-city records) and geocoding cache.
 
 ## Configuration
 
@@ -119,15 +98,12 @@ cp .env.example .env
 ## Local run
 
 ```bash
-go mod tidy
+# Install Rust 1.90+ and 7-Zip (the 7z executable is used for BASE.7z).
 TELEGRAM_BOT_TOKEN=... \
 KLADR_SOURCE_PATH=/absolute/path/to/BASE.7z \
 GAR_DATA_PATH=./data/gar_overlay.json \
-GAR_OVERLAY_REGIONS=77,78 \
-DOWNLOAD_RELAY_HOST=root@185.231.154.188 \
-DOWNLOAD_RELAY_SSH_KEY=/root/.ssh/id_rsa_georgri_github \
 USER_STATE_PATH=./data/user_state.json \
-go run ./cmd/sledopyt-addresses
+cargo run --release --locked
 ```
 
 ## Docker run
@@ -174,20 +150,6 @@ The updater script `deploy/scripts/update-kladr-gar-data.sh` downloads yesterday
 
 ## Testing for large cities (Moscow / Moscow region)
 
-Recommended check on VPS:
+Run `cargo test --locked` for the offline command flow. To measure index loading and searches on real data, create an output directory, then run `cargo run --release --locked --example measure -- /path/to/output` with `KLADR_SOURCE_PATH` and `GAR_DATA_PATH` set. The example writes ordered TSV results and reports median and p95 search times.
 
-1. Load full `BASE.7z`.
-2. In Telegram:
-   - `/cityname москва`
-   - `/city <moscow_code>`
-   - send a formula with common house result.
-3. Observe memory and CPU:
-   - `docker stats`
-   - `journalctl -u sledopyt-addresses -f`
-
-With 8 GB RAM this design is feasible if only required tables are loaded; monitor startup peak during extraction/loading.
-
-## Notes
-
-- KLADR house fields may contain ranges/lists; parser normalizes and expands short numeric ranges.
-- Bot currently uses plain text command flow for reliability in long polling mode.
+For a single offline query, set `ONESHOT_CITY_CODE`, `ONESHOT_FORMULA` and optionally `ONESHOT_LIMIT` (0 returns all matches). This mode does not contact Telegram.

@@ -125,7 +125,7 @@ mv "$KLADR_NEXT" "$KLADR_HOST_PATH"
 mv "$GAR_NEXT" "$GAR_HOST_PATH"
 
 echo "Restarting bot container to pick up fresh data..."
-/usr/bin/docker-compose -f "$ROOT_DIR/docker-compose.yml" up -d --no-build sledopyt-addresses
+/usr/bin/docker-compose -f "$ROOT_DIR/docker-compose.yml" up -d --no-deps --no-build --force-recreate sledopyt-addresses
 /usr/bin/docker-compose -f "$ROOT_DIR/docker-compose.yml" logs --tail=30 sledopyt-addresses
 
 echo "KLADR + GAR update completed."
