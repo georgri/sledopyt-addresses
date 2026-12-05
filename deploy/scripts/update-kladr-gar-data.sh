@@ -1,131 +1,114 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-ENV_FILE="$ROOT_DIR/.env"
-LOCK_FILE="$ROOT_DIR/data/.data-update.lock"
-TMP_DIR="$ROOT_DIR/data/.tmp-update"
-SOCKS_SOCKET="$TMP_DIR/relay-socks.socket"
-
-if [[ ! -f "$ENV_FILE" ]]; then
-  echo "missing .env file: $ENV_FILE" >&2
-  exit 1
-fi
-
-mkdir -p "$ROOT_DIR/data"
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-  echo "data update already running" >&2
-  exit 0
-fi
-
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+cd "$root"
 set -a
-source "$ENV_FILE"
+source .env
 set +a
-
-GAR_OVERLAY_REGIONS="${GAR_OVERLAY_REGIONS:-77,78}"
-KLADR_SOURCE_PATH="${KLADR_SOURCE_PATH:-/app/data/BASE.7z}"
-GAR_DATA_PATH="${GAR_DATA_PATH:-/app/data/gar_overlay.json}"
-DOWNLOAD_RELAY_HOST="${DOWNLOAD_RELAY_HOST:-}"
-DOWNLOAD_RELAY_SSH_KEY="${DOWNLOAD_RELAY_SSH_KEY:-/root/.ssh/id_rsa_georgri_github}"
-RELAY_SOCKS_PORT="${RELAY_SOCKS_PORT:-1080}"
-APP_IMAGE="${APP_IMAGE:-sledopyt-addresses_sledopyt-addresses}"
-
-cleanup_tunnel() {
-  if [[ -n "$DOWNLOAD_RELAY_HOST" ]]; then
-    ssh -S "$SOCKS_SOCKET" -O exit "$DOWNLOAD_RELAY_HOST" >/dev/null 2>&1 || true
-  fi
+mkdir -p data/.tmp-update
+exec 9>data/.data-update.lock
+flock -n 9 || { echo "An update is already running"; exit 0; }
+stage=$(mktemp -d "$root/data/.tmp-update/run.XXXXXX")
+inside="/app/data/${stage#"$root/data/"}"
+socket="$stage/relay.sock"
+image=${APP_IMAGE:-sledopyt-addresses_sledopyt-addresses}
+regions=${GAR_OVERLAY_REGIONS:-77,78}
+kladr=${KLADR_SOURCE_PATH:-/app/data/BASE.7z}
+gar=${GAR_DATA_PATH:-/app/data/gar_overlay.json}
+[[ "$kladr" == /app/data/* && "$gar" == /app/data/* ]]
+local_kladr="$root/data/${kladr#/app/data/}"
+local_gar="$root/data/${gar#/app/data/}"
+manifest="$root/data/.sledopyt-release"
+publishing=0
+restore_file() {
+    if [[ -f "$1" ]]; then mv -f "$1" "$2"; else rm -f -- "$2"; fi
 }
-trap cleanup_tunnel EXIT
-
-if [[ -n "$DOWNLOAD_RELAY_HOST" ]]; then
-  if [[ ! -f "$DOWNLOAD_RELAY_SSH_KEY" ]]; then
-    echo "relay ssh key not found: $DOWNLOAD_RELAY_SSH_KEY" >&2
-    exit 1
-  fi
-  rm -f "$SOCKS_SOCKET"
-  ssh -i "$DOWNLOAD_RELAY_SSH_KEY" \
-    -o ExitOnForwardFailure=yes \
-    -o StrictHostKeyChecking=accept-new \
-    -o UserKnownHostsFile=/root/.ssh/known_hosts \
-    -M -S "$SOCKS_SOCKET" -fnNT \
-    -D "127.0.0.1:${RELAY_SOCKS_PORT}" \
-    "$DOWNLOAD_RELAY_HOST"
-  export HTTPS_PROXY="socks5://127.0.0.1:${RELAY_SOCKS_PORT}"
-  export HTTP_PROXY="$HTTPS_PROXY"
-  export ALL_PROXY="$HTTPS_PROXY"
-  export NO_PROXY="localhost,127.0.0.1"
-  echo "Using relay host ${DOWNLOAD_RELAY_HOST} via SOCKS on 127.0.0.1:${RELAY_SOCKS_PORT}"
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    set +e
+    if ((publishing)); then
+        restore_file "$stage/old-kladr" "$local_kladr"
+        restore_file "$stage/old-gar" "$local_gar"
+        systemctl restart sledopyt-addresses.service
+    fi
+    if [[ -S "$socket" ]]; then ssh -S "$socket" -O exit "$DOWNLOAD_RELAY_HOST" >/dev/null 2>&1; fi
+    rm -rf -- "$stage"
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [[ -n "${DOWNLOAD_RELAY_HOST:-}" ]]; then
+    port=${RELAY_SOCKS_PORT:-1080}
+    ssh -i "${DOWNLOAD_RELAY_SSH_KEY:-/root/.ssh/id_rsa_georgri_github}" \
+        -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ExitOnForwardFailure=yes \
+        -M -S "$socket" -fnNT -D "127.0.0.1:$port" "$DOWNLOAD_RELAY_HOST"
+    export HTTPS_PROXY="socks5h://127.0.0.1:$port" HTTP_PROXY="socks5h://127.0.0.1:$port"
+    export NO_PROXY=localhost,127.0.0.1
 fi
 
-if [[ "$KLADR_SOURCE_PATH" != /app/data/* ]]; then
-  echo "KLADR_SOURCE_PATH must point to /app/data inside container, got: $KLADR_SOURCE_PATH" >&2
-  exit 1
+curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
+    https://fias.nalog.ru/WebServices/Public/GetAllDownloadFileInfo -o "$stage/releases.json"
+python3 - "$stage/releases.json" > "$stage/urls" <<'PY'
+import json, sys
+from urllib.parse import urlsplit
+with open(sys.argv[1]) as f:
+    versions = sorted(json.load(f), key=lambda row: int(row["VersionId"]), reverse=True)
+# KLADR and GAR have different publication schedules.
+for field in ("Kladr47ZUrl", "GarXMLFullURL"):
+    link = next((row[field] for row in versions if row.get(field)), "")
+    url = urlsplit(link)
+    if url.scheme != "https" or url.netloc != "fias-file.nalog.ru" or not url.path.startswith("/downloads/"):
+        raise SystemExit(f"Missing official release URL for {field}")
+    print(link)
+PY
+mapfile -t urls < "$stage/urls"
+printf '%s\n' "${urls[0]}" "${urls[1]}" "$regions" "house-parts-v1" "$kladr" "$gar" > "$stage/manifest"
+if [[ -s "$local_kladr" && -s "$local_gar" ]] && cmp -s "$manifest" "$stage/manifest"; then
+    echo "Both address databases are up to date"
+    exit 0
 fi
-if [[ "$GAR_DATA_PATH" != /app/data/* ]]; then
-  echo "GAR_DATA_PATH must point to /app/data inside container, got: $GAR_DATA_PATH" >&2
-  exit 1
+printf 'KLADR %s\nGAR %s\n' "${urls[@]}"
+old=()
+if [[ -f "$manifest" ]]; then mapfile -t old < "$manifest"; fi
+if [[ "${old[0]:-}" == "${urls[0]}" && "${old[4]:-}" == "$kladr" && -s "$local_kladr" ]]; then
+    ln "$local_kladr" "$stage/BASE.7z"
+else
+    curl -fLsS --retry 3 --connect-timeout 20 --max-time 1200 "${urls[0]}" -o "$stage/BASE.7z"
 fi
-
-KLADR_HOST_PATH="$ROOT_DIR/data/${KLADR_SOURCE_PATH#/app/data/}"
-GAR_HOST_PATH="$ROOT_DIR/data/${GAR_DATA_PATH#/app/data/}"
-KLADR_NEXT="$KLADR_HOST_PATH.next"
-GAR_NEXT="$GAR_HOST_PATH.next"
-
-mkdir -p "$(dirname "$KLADR_HOST_PATH")" "$(dirname "$GAR_HOST_PATH")" "$TMP_DIR"
-
-TARGET_DATE=""
-KLADR_URL=""
-GAR_URL=""
-for day_shift in $(seq 1 14); do
-  ds="$(date -u -d "-${day_shift} day" +%Y.%m.%d)"
-  iso="$(date -u -d "-${day_shift} day" +%F)"
-  kladr_candidate="https://fias-file.nalog.ru/downloads/${ds}/base.7z"
-  gar_candidate="https://fias-file.nalog.ru/downloads/${ds}/gar_xml.zip"
-  if curl -fsSI --connect-timeout 12 --max-time 20 "$kladr_candidate" >/dev/null &&
-    curl -fsSI --connect-timeout 12 --max-time 20 "$gar_candidate" >/dev/null; then
-    TARGET_DATE="$iso"
-    KLADR_URL="$kladr_candidate"
-    GAR_URL="$gar_candidate"
-    break
-  fi
+if [[ "${old[1]:-}" == "${urls[1]}" && "${old[2]:-}" == "$regions" && "${old[3]:-}" == house-parts-v1 && "${old[5]:-}" == "$gar" && -s "$local_gar" ]]; then
+    ln "$local_gar" "$stage/gar_overlay.json"
+else
+    docker run --rm --network host --entrypoint /usr/local/bin/gar-fetch \
+        -e GOMEMLIMIT=1GiB -e GOGC=50 -e HTTPS_PROXY -e HTTP_PROXY -e NO_PROXY \
+        -v "$root/data:/app/data" "$image" -zip-url "${urls[1]}" -regions "$regions" -out "$inside/gar_overlay.json"
+fi
+docker run --rm --network none -v "$root/data:/app/data:ro" \
+    -e KLADR_SOURCE_PATH="$inside/BASE.7z" -e GAR_DATA_PATH="$inside/gar_overlay.json" \
+    -e ONESHOT_CITY_CODE=77000000000 -e ONESHOT_FORMULA=10 -e ONESHOT_LIMIT=1 \
+    "$image" > "$stage/check"
+grep -q 'matches=1$' "$stage/check"
+mkdir -p "$(dirname "$local_kladr")" "$(dirname "$local_gar")"
+if [[ -f "$local_kladr" ]]; then ln "$local_kladr" "$stage/old-kladr"; fi
+if [[ -f "$local_gar" ]]; then ln "$local_gar" "$stage/old-gar"; fi
+publishing=1
+if ! [[ "$stage/BASE.7z" -ef "$local_kladr" ]]; then mv -f "$stage/BASE.7z" "$local_kladr"; fi
+if ! [[ "$stage/gar_overlay.json" -ef "$local_gar" ]]; then mv -f "$stage/gar_overlay.json" "$local_gar"; fi
+systemctl restart sledopyt-addresses.service
+started=""
+for ((i=0;i<90;i++)); do
+    if [[ -z "$started" ]]; then started=$(docker inspect -f '{{.State.StartedAt}}' sledopyt-addresses 2>/dev/null || true); fi
+    if [[ -z "$started" ]]; then sleep 2; continue; fi
+    logs=$(docker logs --since "$started" --tail 50 sledopyt-addresses 2>&1 || true)
+    if [[ "$logs" == *"Telegram long polling ready"* ]]; then
+        mv -f "$stage/manifest" "$manifest"
+        publishing=0
+        echo "Updated databases loaded; Telegram polling is ready"
+        exit 0
+    fi
+    sleep 2
 done
-if [[ -z "$TARGET_DATE" || -z "$KLADR_URL" || -z "$GAR_URL" ]]; then
-  echo "no suitable date found on fias-file.nalog.ru for last 14 days" >&2
-  exit 1
-fi
-
-echo "Using data version date: $TARGET_DATE"
-echo "Downloading KLADR BASE.7z..."
-curl -fL --retry 3 --retry-delay 5 "$KLADR_URL" -o "$KLADR_NEXT"
-
-echo "Building GAR overlay for regions: $GAR_OVERLAY_REGIONS"
-if ! /usr/bin/docker image inspect "$APP_IMAGE" >/dev/null 2>&1; then
-  /usr/bin/docker-compose -f "$ROOT_DIR/docker-compose.yml" build sledopyt-addresses
-fi
-/usr/bin/docker run --rm \
-  --network host \
-  --entrypoint /usr/local/bin/gar-fetch \
-  -e GOMEMLIMIT=1GiB \
-  -e GOGC=50 \
-  -e HTTPS_PROXY="${HTTPS_PROXY:-}" \
-  -e HTTP_PROXY="${HTTP_PROXY:-}" \
-  -e ALL_PROXY="${ALL_PROXY:-}" \
-  -e NO_PROXY="${NO_PROXY:-}" \
-  -v "$ROOT_DIR/data:/app/data" \
-  "$APP_IMAGE" \
-  -zip-url "$GAR_URL" \
-  -regions "$GAR_OVERLAY_REGIONS" \
-  -out "/app/data/${GAR_DATA_PATH#/app/data/}.next"
-
-test -s "$KLADR_NEXT"
-test -s "$GAR_NEXT"
-
-mv "$KLADR_NEXT" "$KLADR_HOST_PATH"
-mv "$GAR_NEXT" "$GAR_HOST_PATH"
-
-echo "Restarting bot container to pick up fresh data..."
-/usr/bin/docker-compose -f "$ROOT_DIR/docker-compose.yml" up -d --no-deps --no-build --force-recreate sledopyt-addresses
-/usr/bin/docker-compose -f "$ROOT_DIR/docker-compose.yml" logs --tail=30 sledopyt-addresses
-
-echo "KLADR + GAR update completed."
+echo "Bot did not become ready after the update" >&2
+exit 1

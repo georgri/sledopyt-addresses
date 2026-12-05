@@ -33,7 +33,8 @@ fn main() -> Result<()> {
     if !city.is_empty() && !expr.is_empty() {
         let f = formula::Formula::parse(&expr)?;
         let limit = setting("ONESHOT_LIMIT", "30").parse().unwrap_or(30);
-        let rows = idx.find(&city, &f, limit);
+        let kinds = sledopyt_addresses::street::parse(&setting("ONESHOT_STREET_TYPES", ""));
+        let rows = idx.find_filtered(&city, &f, limit, &kinds);
         println!(
             "one-shot city={city} formula={} matches={}",
             f.normalized,

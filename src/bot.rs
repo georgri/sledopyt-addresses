@@ -116,11 +116,15 @@ pub struct Bot {
     tg: Telegram,
     path: PathBuf,
     choices: Choices,
+    filters: Choices,
+    filter_path: PathBuf,
     sessions: HashMap<i64, Session>,
 }
 impl Bot {
     pub fn new(token: &str, index: Index, geo: Geocoder, path: PathBuf) -> Result<Self> {
         let choices = storage::choices(&path)?;
+        let filter_path = path.with_extension("street-types.json");
+        let filters = storage::read(&filter_path)?;
         let tg = Telegram {
             base: format!("https://api.telegram.org/bot{token}"),
             http: Client::builder().timeout(Duration::from_secs(70)).build()?,
@@ -131,6 +135,8 @@ impl Bot {
             tg,
             path,
             choices,
+            filters,
+            filter_path,
             sessions: HashMap::new(),
         })
     }
@@ -186,6 +192,7 @@ impl Bot {
                 .text(chat, "Формат: /cityname <подстрока названия города>"),
             "/cityname" => self.suggest(chat, arg),
             "/city" => self.add(chat, user, arg),
+            "/street" => self.street_filter(chat, user, arg),
             "/citylist" => {
                 let Some(codes) = self.choices.get(&user) else {
                     return self.tg.text(
@@ -291,6 +298,54 @@ impl Bot {
         self.sessions.remove(&user);
         self.tg.text(chat,&format!("Добавлено городов: {}.\nТеперь выбрано: {total}.\nПоиск будет идти по выбранным городам и их дочерним кодам.\nИспользуй /citylist для просмотра.",total-before))
     }
+    fn street_filter(&mut self, chat: i64, user: i64, raw: &str) -> Result<()> {
+        let current = self
+            .filters
+            .get(&user)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if raw.trim().is_empty() {
+            let status = if current.is_empty() {
+                "все".into()
+            } else {
+                current.join(", ")
+            };
+            return self.tg.text(chat,&format!("Типы улиц: {status}.\n/street ул пер — улицы и переулки\n/street пр — проезды и проспекты\n/street все — снять фильтр"));
+        }
+        let reset = matches!(
+            raw.trim().to_lowercase().as_str(),
+            "все" | "всё" | "all" | "*"
+        );
+        let kinds = if reset {
+            Vec::new()
+        } else {
+            sledopyt_addresses::street::parse(raw)
+        };
+        if kinds.is_empty() && !reset {
+            return self.tg.text(
+                chat,
+                "Укажи тип улицы, например /street ул или /street все.",
+            );
+        }
+        if let Some(bad) = kinds.iter().find(|k| !self.index.known_type(k)) {
+            return self.tg.text(chat,&format!("Неизвестный тип улицы: {bad}. Например: /street ул пер, /street пр-д или /street все."));
+        }
+        let mut next = self.filters.clone();
+        let reply = if kinds.is_empty() {
+            next.remove(&user);
+            "Поиск по всем типам улиц.".into()
+        } else {
+            next.insert(user, kinds.clone());
+            format!("Поиск по типам: {}.", kinds.join(", "))
+        };
+        storage::save(&self.filter_path, &next)?;
+        self.filters = next;
+        if let Some(session) = self.sessions.get_mut(&user) {
+            session.results.clear();
+            session.offset = 0;
+        }
+        self.tg.text(chat, &reply)
+    }
     fn formula(&mut self, chat: i64, user: i64, text: &str) -> Result<()> {
         let f = match Formula::parse(text) {
             Ok(f) => f,
@@ -306,7 +361,15 @@ impl Bot {
         let mut seen = HashSet::new();
         let mut all = Vec::new();
         for code in &self.choices[&user] {
-            for m in self.index.find(code, &f, 0) {
+            for m in self.index.find_filtered(
+                code,
+                &f,
+                0,
+                self.filters
+                    .get(&user)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default(),
+            ) {
                 if seen.insert((
                     m.city.to_lowercase(),
                     m.street.to_lowercase(),
@@ -358,7 +421,7 @@ impl Bot {
                 "- {}: {}, дом {}",
                 m.city,
                 m.street,
-                m.house.to_uppercase()
+                sledopyt_addresses::house::display(&m.house)
             )?;
             if let Some(km) = m.km {
                 write!(txt, " ({km:.1} км)")?;
@@ -411,8 +474,8 @@ impl Bot {
         self.page(chat, user, "")
     }
 }
-const START: &str = "Привет! Я бот Sledopyt Addresses.\n\n1) Найди город: /cityname <часть названия>, например /cityname москва\n2) Добавь 1+ города в поиск: /city <код>\n3) Проверь выбранные: /citylist\n4) Отправь формулу дома, например: 1 + 3*x2 - 4*x5 + \"б\"\n5) Для сортировки по расстоянию: /loc, затем /sortdistance\n\nКоманды: /cities, /cityname <текст>, /city <код>, /citylist, /cityclear, /more, /loc, /sortdistance, /help";
-const HELP: &str = "Формула поддерживает:\n- целые числа\n- переменные x1, x2, x3 ...\n- операции + и -\n- умножение коэффициента на xN (например 4*x2)\n- суффикс буквой: + \"б\"\n\nПример: 1 + 3*x2 - 4*x5 + \"б\"\n\nГорода:\n- поиск: /cityname <подстрока>\n- добавить в выбор: /city <код>\n- список выбора: /citylist\n- очистить выбор: /cityclear\n\nРасстояния:\n- отправить геопозицию: /loc\n- отсортировать текущую выдачу по расстоянию: /sortdistance";
+const START: &str = "Привет! Я бот Sledopyt Addresses.\n\n1) Найди город: /cityname <часть названия>, например /cityname москва\n2) Добавь 1+ города в поиск: /city <код>\n3) Проверь выбранные: /citylist\n4) Отправь формулу дома, например: 1 + 3*x2 - 4*x5 + \"б\"\n5) Для сортировки по расстоянию: /loc, затем /sortdistance\n\nКоманды: /cities, /cityname <текст>, /city <код>, /citylist, /cityclear, /street, /more, /loc, /sortdistance, /help";
+const HELP: &str = "Формула поддерживает:\n- целые числа\n- переменные x1, x2, x3 ...\n- операции + и -\n- умножение коэффициента на xN (например 4*x2)\n- суффикс буквой: + \"б\"\n\nПример: 1 + 3*x2 - 4*x5 + \"б\"\n\nНомер дома может состоять из нескольких формул: дом X3+1, корп. X5+3; 12/3; 12/3к2стр1; 7 лит. А. Косая черта разделяет части номера. Числа в названии улицы читаются словами: 9 Мая → Девятого Мая (X2 = 6), 5-й Донской → Пятый Донской. Тип улицы в отсчёт не входит.\n\n/street ул пер — фильтр по типам, /street все — снять. Пр — проезд и проспект, пр-д и пр-кт выбираются отдельно.\n\nГорода:\n- поиск: /cityname <подстрока>\n- добавить в выбор: /city <код>\n- список выбора: /citylist\n- очистить выбор: /cityclear\n\nРасстояния:\n- отправить геопозицию: /loc\n- отсортировать текущую выдачу по расстоянию: /sortdistance";
 const CITIES: &str = "Городов очень много, поэтому используй поиск по подстроке:\n/cityname <часть названия>\n\nПример:\n/cityname москва\n\nЯ предложу до 50 вариантов с кодами для /city <код>.";
 
 #[cfg(test)]
@@ -548,6 +611,12 @@ mod tests {
             }),
         )?;
         handle(&mut app, "/sortdistance", None)?;
+        handle(&mut app, "/street ул", None)?;
+        assert_eq!(storage::choices(&app.filter_path)?[&7], ["улица"]);
+        handle(&mut app, "/street нет-такого", None)?;
+        assert_eq!(storage::choices(&app.filter_path)?[&7], ["улица"]);
+        handle(&mut app, "/street все", None)?;
+        assert!(!storage::choices(&app.filter_path)?.contains_key(&7));
         handle(&mut app, "/cityclear", None)?;
         handle(&mut app, "/city gar77-1", None)?;
         assert_eq!(storage::choices(&state)?[&7], ["gar77-1"]);

@@ -33,6 +33,14 @@ Example:
 1 + 3*x2 - 4*x5 + "б"
 ```
 
+### Sledopyt addresses and numbered streets
+
+Use independent expressions for each address component. For example, `дом X3+1, корп. X5+3`, `X2/7`, `12/3к2стр1`, or `7 лит. А`. Slash separates two parts of one house number. A search for a plain `7` does not match the denominator of `6/7`.
+
+The letter sequence uses Russian spoken street names and includes **ё**. It excludes the street type. On **9 Мая**, the second letter of **Девятого Мая** is **Е** (6). In **Пятый Донской**, the third letter is **Т** (20), the fifth is **Й** (11), so the compound formula above gives **21 корп. 14**. Ordinals, month names, years and anniversary names are handled from their spelling. Local names with irregular readings may differ.
+
+Use `/street ул пер` to select multiple types, `/street` for current settings, or `/street все` to clear. The choice is saved per Telegram user. `пр` includes both проезд and проспект. Use `пр-д` or `пр-кт` for a single type. For CLI queries, set `ONESHOT_STREET_TYPES`.
+
 ## KLADR source and parsing
 
 Official source format:
@@ -81,7 +89,7 @@ Environment variables:
 - `GAR_DATA_PATH` - optional path to generated GAR overlay JSON.
 - `GAR_OVERLAY_REGIONS` - optional regions for GAR bootstrap/updater (`77,78` default).
 - `DOWNLOAD_RELAY_HOST` - optional SSH host for network relay during data updates (for servers without direct access to FIAS endpoints).
-- `DOWNLOAD_RELAY_SSH_KEY` - optional SSH private key path on server for relay connection.
+- `DOWNLOAD_RELAY_SSH_KEY` - SSH identity for the optional relay. Pin the verified host key first. Forwarding to `fias.nalog.ru:443` and `fias-file.nalog.ru:443` is sufficient.
 - `RELAY_SOCKS_PORT` - optional local SOCKS proxy port for relay tunnel (`1080` default).
 - `USER_STATE_PATH` - optional (`data/user_state.json` default).
 - `GEOCODE_CACHE_PATH` - optional path for persisted OpenStreetMap geocode cache (`data/geocode_cache.json` default).
@@ -127,6 +135,8 @@ cp .env.example .env
 # set TELEGRAM_BOT_TOKEN and KLADR_SOURCE_PATH in .env
 ```
 
+Build the release with `docker compose build` when deploying source changes. The service uses the built images on restart. On its first start, it builds missing images.
+
 Install and start service:
 
 ```bash
@@ -146,7 +156,7 @@ sudo systemctl enable --now sledopyt-data-update.timer
 sudo systemctl list-timers | rg sledopyt-data-update
 ```
 
-The updater script `deploy/scripts/update-kladr-gar-data.sh` downloads yesterday's official KLADR/GAR release when available, regenerates GAR overlay for configured regions, and restarts bot container.
+The updater script `deploy/scripts/update-kladr-gar-data.sh` selects the latest KLADR and GAR independently from the official FIAS release catalogue. It validates staged files, reloads the bot, checks Telegram polling and records the installed versions. An unchanged pair is skipped.
 
 ## Testing for large cities (Moscow / Moscow region)
 

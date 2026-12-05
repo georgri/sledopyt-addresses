@@ -213,7 +213,7 @@ pub fn map_link(items: &[Address]) -> Option<(usize, String)> {
             let properties = if compact {
                 json!({"i":features.len()+1})
             } else {
-                json!({"n":format!("{}, {}, {}",item.city,item.street,item.house.to_uppercase())})
+                json!({"n":format!("{}, {}, {}",item.city,item.street,sledopyt_addresses::house::display(&item.house))})
             };
             let round = |n: f64| (n * 1e5).round() / 1e5;
             features.push(json!({"type":"Feature","geometry":{"type":"Point","coordinates":[round(lon),round(lat)]},"properties":properties}));

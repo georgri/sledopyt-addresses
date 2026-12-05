@@ -56,6 +56,8 @@ type houseObject struct {
 	HouseNum string
 	AddNum1  string
 	AddNum2  string
+	AddType1 string
+	AddType2 string
 	IsActual string
 	IsActive string
 }
@@ -73,9 +75,9 @@ type streetMeta struct {
 }
 
 type regionMeta struct {
-	ID   int64
-	Name string
-	Socr string
+	ID    int64
+	Name  string
+	Socr  string
 	Level int
 }
 
@@ -136,14 +138,9 @@ func main() {
 		}
 		for key, entryName := range required {
 			if entryName == "" {
-				log.Printf("region %s skipped: required entry not found for %s", regionCode, key)
-				required = nil
-				break
+				log.Fatalf("region %s: required entry %s not found", regionCode, key)
 			}
 			log.Printf("region %s entry %-9s: %s", regionCode, key, entryName)
-		}
-		if required == nil {
-			continue
 		}
 
 		regionOverlay, err := buildOverlay(
@@ -156,6 +153,9 @@ func main() {
 		)
 		if err != nil {
 			log.Fatalf("build overlay for region %s: %v", regionCode, err)
+		}
+		if len(regionOverlay.Regions) == 0 {
+			log.Fatalf("region %s produced no streets", regionCode)
 		}
 		overlay.Regions = append(overlay.Regions, regionOverlay.Regions...)
 	}
@@ -471,7 +471,7 @@ func (z *remoteZip) getRangeResponse(start, end int64) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusPartialContent {
 		resp.Body.Close()
 		return nil, fmt.Errorf("range status: %s", resp.Status)
 	}
@@ -858,6 +858,8 @@ func collectStreetHouses(z *remoteZip, entryName string, houseToStreet map[int64
 			HouseNum: attr(se.Attr, "HOUSENUM"),
 			AddNum1:  attr(se.Attr, "ADDNUM1"),
 			AddNum2:  attr(se.Attr, "ADDNUM2"),
+			AddType1: attr(se.Attr, "ADDTYPE1"),
+			AddType2: attr(se.Attr, "ADDTYPE2"),
 			IsActual: attr(se.Attr, "ISACTUAL"),
 			IsActive: attr(se.Attr, "ISACTIVE"),
 		}
@@ -877,49 +879,41 @@ func collectStreetHouses(z *remoteZip, entryName string, houseToStreet map[int64
 			m = make(map[string]struct{}, 16)
 			out[sid] = m
 		}
-		for _, h := range normalizeHouseVariants(house.HouseNum, house.AddNum1, house.AddNum2) {
+		if h, ok := house.label(); ok {
 			m[h] = struct{}{}
 		}
 	}
 	return out, nil
 }
 
-func normalizeHouseVariants(houseNum, add1, add2 string) []string {
-	base := normalizeHouseToken(houseNum)
+// ADDTYPE identifiers in the official AS_ADDHOUSE_TYPES dictionary.
+func (house houseObject) label() (string, bool) {
+	clean := func(v string) string { return strings.ToLower(strings.Join(strings.Fields(v), "")) }
+	base := clean(house.HouseNum)
 	if base == "" {
-		return nil
+		return "", false
 	}
-	out := []string{base}
-	a1 := normalizeHouseToken(add1)
-	if a1 != "" && isLetterSuffix(a1) {
-		out = append(out, base+a1)
-	}
-	a2 := normalizeHouseToken(add2)
-	if a1 != "" && a2 != "" && isLetterSuffix(a2) {
-		out = append(out, base+a1+a2)
-	}
-	return out
-}
-
-func normalizeHouseToken(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	s = strings.ReplaceAll(s, " ", "")
-	s = strings.ReplaceAll(s, "-", "")
-	s = strings.ReplaceAll(s, ".", "")
-	return s
-}
-
-func isLetterSuffix(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'а' && r <= 'я') || r == 'ё' {
+	for _, part := range [][2]string{{house.AddType1, house.AddNum1}, {house.AddType2, house.AddNum2}} {
+		n := clean(part[1])
+		if n == "" {
 			continue
 		}
-		return false
+		var marker string
+		switch part[0] {
+		case "1":
+			marker = "к"
+		case "2":
+			marker = "стр"
+		case "3":
+			marker = "соор"
+		case "4":
+			marker = "лит"
+		default:
+			return "", false
+		}
+		base += marker + n
 	}
-	return true
+	return base, true
 }
 
 func parsePathIDs(path string) []int64 {

@@ -78,10 +78,18 @@ impl Tables {
             )?;
             let end = offset + field[16] as usize;
             ensure!(end <= row_len, "invalid DBF field width");
-            if let Some(i) = fields.iter().position(|s| *s == name) {
+            if let Some(i) = fields
+                .iter()
+                .position(|s| s.trim_start_matches('?') == name)
+            {
                 ranges[i] = Some(offset..end);
             }
             offset = end;
+        }
+        for (i, key) in fields.iter().enumerate() {
+            if key.starts_with('?') && ranges[i].is_none() {
+                ranges[i] = Some(0..0);
+            }
         }
         ensure!(
             ranges.iter().all(Option::is_some),

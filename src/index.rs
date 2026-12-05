@@ -21,12 +21,17 @@ struct Street {
     display: Box<str>,
     letters: Box<[u8]>,
     houses: Vec<u32>,
+    kind: u16,
 }
 impl Street {
-    fn new(name: &str, kind: &str) -> Self {
+    fn new(name: &str, kind: &str, types: &mut HashMap<String, u16>) -> Self {
+        let canonical = crate::street::canonical(&kind.to_lowercase()).into_owned();
+        let next = types.len() as u16;
+        let kind_id = *types.entry(canonical).or_insert(next);
         Self {
             display: format!("{name} {kind}").trim().into(),
-            letters: letters(name),
+            letters: letters(name, kind),
+            kind: kind_id,
             houses: Vec::new(),
         }
     }
@@ -44,6 +49,7 @@ pub struct Index {
     pub cities: BTreeMap<String, City>,
     dictionary: HashMap<Box<str>, u32>,
     suggestions: Vec<(String, String)>,
+    types: HashMap<String, u16>,
 }
 
 fn intern(dict: &mut HashMap<Box<str>, u32>, s: &str) -> u32 {
@@ -54,9 +60,23 @@ fn intern(dict: &mut HashMap<Box<str>, u32>, s: &str) -> u32 {
     dict.insert(s.into(), id);
     id
 }
-fn add_houses(raw: &str, dict: &mut HashMap<Box<str>, u32>, ids: &mut Vec<u32>) {
+fn add_houses(raw: &str, corpus: &str, dict: &mut HashMap<Box<str>, u32>, ids: &mut Vec<u32>) {
+    let raw = crate::house::database_labels(raw);
+    let mut add = |part: &str| {
+        if corpus.is_empty() {
+            ids.push(intern(dict, part));
+        } else {
+            for k in corpus
+                .split([',', ';'])
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            {
+                ids.push(intern(dict, &format!("{part}к{k}")));
+            }
+        }
+    };
     for part in raw
-        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ';' | '/'))
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ';'))
         .filter(|s| !s.is_empty())
     {
         let part = part.trim_matches('.');
@@ -65,14 +85,14 @@ fn add_houses(raw: &str, dict: &mut HashMap<Box<str>, u32>, ids: &mut Vec<u32>) 
                 if let (Ok(lo), Ok(hi)) = (a.parse::<u64>(), b.parse::<u64>()) {
                     if lo > 0 && hi >= lo && hi - lo <= 200 {
                         for i in lo..=hi {
-                            ids.push(intern(dict, &i.to_string()));
+                            add(&i.to_string());
                         }
                         continue;
                     }
                 }
             }
         }
-        ids.push(intern(dict, part));
+        add(part);
     }
 }
 pub fn prefix(code: &str) -> &str {
@@ -156,6 +176,7 @@ impl Index {
                 Ok(())
             },
         )?;
+        let mut types = HashMap::new();
         let mut street_ids = HashMap::<[u8; 17], (usize, usize)>::new();
         tables.rows(
             "STREET.DBF",
@@ -179,32 +200,48 @@ impl Index {
                 };
                 let streets = &mut cities[id].streets;
                 street_ids.insert(code[..17].try_into()?, (id, streets.len()));
-                streets.push(Street::new(decode(name).trim(), decode(kind).trim()));
+                streets.push(Street::new(
+                    decode(name).trim(),
+                    decode(kind).trim(),
+                    &mut types,
+                ));
                 Ok(())
             },
         )?;
         let mut dictionary = HashMap::new();
-        tables.rows("DOMA.DBF", ["CODE", "NAME"], |[code, name]| {
-            if code.len() >= 17 && !name.is_empty() {
-                let key: &[u8; 17] = code[..17].try_into()?;
-                if let Some(&(c, s)) = street_ids.get(key) {
-                    let text = decode(name);
-                    if text.is_ascii() {
-                        add_houses(&text, &mut dictionary, &mut cities[c].streets[s].houses);
-                    } else {
-                        add_houses(
-                            &text.to_lowercase(),
-                            &mut dictionary,
-                            &mut cities[c].streets[s].houses,
-                        );
+        tables.rows(
+            "DOMA.DBF",
+            ["CODE", "NAME", "?KORP"],
+            |[code, name, korp]| {
+                if code.len() >= 17 && !name.is_empty() {
+                    let key: &[u8; 17] = code[..17].try_into()?;
+                    if let Some(&(c, s)) = street_ids.get(key) {
+                        let text = decode(name);
+                        let corpus = decode(korp).trim().to_lowercase();
+                        if text.is_ascii() {
+                            add_houses(
+                                &text,
+                                &corpus,
+                                &mut dictionary,
+                                &mut cities[c].streets[s].houses,
+                            );
+                        } else {
+                            add_houses(
+                                &text.to_lowercase(),
+                                &corpus,
+                                &mut dictionary,
+                                &mut cities[c].streets[s].houses,
+                            );
+                        }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         drop(street_ids);
         let mut idx = Index {
             dictionary,
+            types,
             ..Default::default()
         };
         for (code, id) in city_ids {
@@ -277,7 +314,7 @@ impl Index {
                 if st.name.trim().is_empty() {
                     continue;
                 }
-                let mut street = Street::new(st.name.trim(), st.kind.trim());
+                let mut street = Street::new(st.name.trim(), st.kind.trim(), &mut self.types);
                 for h in st.houses {
                     let h = h.trim().to_lowercase();
                     if !h.is_empty() {
@@ -326,7 +363,23 @@ impl Index {
             .map(|(code, _)| (code.as_str(), &self.cities[code]))
             .collect()
     }
+    pub fn known_type(&self, kind: &str) -> bool {
+        self.types.contains_key(kind)
+    }
     pub fn find(&self, code: &str, formula: &Formula, limit: usize) -> Vec<Address> {
+        self.find_filtered(code, formula, limit, &[])
+    }
+    pub fn find_filtered(
+        &self,
+        code: &str,
+        formula: &Formula,
+        limit: usize,
+        filter: &[String],
+    ) -> Vec<Address> {
+        let kinds: Vec<_> = filter
+            .iter()
+            .filter_map(|s| self.types.get(s).copied())
+            .collect();
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let p = prefix(code);
@@ -344,6 +397,9 @@ impl Index {
                 continue;
             }
             for street in &c.streets {
+                if !filter.is_empty() && !kinds.contains(&street.kind) {
+                    continue;
+                }
                 let Some(house) = formula.house(&street.letters) else {
                     continue;
                 };
@@ -372,5 +428,56 @@ impl Index {
         }
         out.sort_by(|a, b| (&a.city, &a.street, &a.house).cmp(&(&b.city, &b.street, &b.house)));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn competition_addresses_and_street_types() {
+        let mut idx = Index::default();
+        let mut city = City {
+            name: "Москва".into(),
+            kind: "г".into(),
+            ..Default::default()
+        };
+        for (name, kind, houses) in [
+            ("5-й Донской", "проезд", "21к14,21стр14,21к14А"),
+            ("5-й Донской", "пр-кт", "21к14"),
+            ("9 Мая", "ул.", "6/7,6/7к2стр1"),
+        ] {
+            let mut s = Street::new(name, kind, &mut idx.types);
+            add_houses(
+                &houses.to_lowercase(),
+                "",
+                &mut idx.dictionary,
+                &mut s.houses,
+            );
+            s.houses.sort_unstable();
+            city.streets.push(s);
+        }
+        idx.cities.insert("77000000000".into(), city);
+        let matches = |expr: &str, kind: &str| {
+            idx.find_filtered(
+                "77000000000",
+                &Formula::parse(expr).unwrap(),
+                0,
+                &crate::street::parse(kind),
+            )
+        };
+        let found = matches("дом X3+1, корп. X5+3", "пр-д");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].house, "21к14");
+        assert_eq!(found[0].street, "5-й Донской проезд");
+        assert_eq!(matches("21к14", "пр").len(), 2);
+        assert!(matches("21к14", "ул").is_empty());
+        assert_eq!(matches("X2 / 7", "ул")[0].house, "6/7");
+        assert!(matches("7", "ул").is_empty());
+        assert_eq!(
+            matches("6/7, корпус 2, строение 1", "улица")[0].house,
+            "6/7к2стр1"
+        );
+        assert_eq!(crate::house::display("21ак14стр1"), "21А корп. 14 стр. 1");
     }
 }
