@@ -48,6 +48,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+gar_proxy=()
 if [[ -n "${DOWNLOAD_RELAY_HOST:-}" ]]; then
     port=${RELAY_SOCKS_PORT:-1080}
     ssh -i "${DOWNLOAD_RELAY_SSH_KEY:-/root/.ssh/id_rsa_georgri_github}" \
@@ -55,6 +56,8 @@ if [[ -n "${DOWNLOAD_RELAY_HOST:-}" ]]; then
         -M -S "$socket" -fnNT -D "127.0.0.1:$port" "$DOWNLOAD_RELAY_HOST"
     export HTTPS_PROXY="socks5h://127.0.0.1:$port" HTTP_PROXY="socks5h://127.0.0.1:$port"
     export NO_PROXY=localhost,127.0.0.1
+    # Go 1.22 uses the socks5 scheme and sends the destination hostname to the relay.
+    gar_proxy=(HTTPS_PROXY="socks5://127.0.0.1:$port" HTTP_PROXY="socks5://127.0.0.1:$port")
 fi
 
 curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
@@ -89,7 +92,7 @@ fi
 if [[ "${old[1]:-}" == "${urls[1]}" && "${old[2]:-}" == "$regions" && "${old[3]:-}" == house-parts-v1 && "${old[5]:-}" == "$local_gar" && -s "$local_gar" ]]; then
     ln "$local_gar" "$stage/gar_overlay.json"
 else
-    GOMEMLIMIT=1GiB GOGC=50 "$bin/gar-fetch" \
+    env "${gar_proxy[@]}" GOMEMLIMIT=1GiB GOGC=50 "$bin/gar-fetch" \
         -zip-url "${urls[1]}" -regions "$regions" -out "$stage/gar_overlay.json"
 fi
 KLADR_SOURCE_PATH="$stage/BASE.7z" GAR_DATA_PATH="$stage/gar_overlay.json" \
