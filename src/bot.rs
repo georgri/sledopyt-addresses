@@ -189,7 +189,7 @@ impl Bot {
             "/cities" => self.tg.text(chat, CITIES),
             "/cityname" if arg.is_empty() => self
                 .tg
-                .text(chat, "Формат: /cityname <подстрока названия города>"),
+                .text(chat, "Напиши название после команды, например /cityname Москва или /cityname Зеленог."),
             "/cityname" => self.suggest(chat, arg),
             "/city" => self.add(chat, user, arg),
             "/street" => self.street_filter(chat, user, arg),
@@ -197,7 +197,7 @@ impl Bot {
                 let Some(codes) = self.choices.get(&user) else {
                     return self.tg.text(
                         chat,
-                        "Список выбранных городов пуст. Используй /cityname и /city <код>.",
+                        "Список выбранных городов пуст. Отправь /cityname Москва и нажми кнопку нужного города.",
                     );
                 };
                 let mut s = String::from("Выбранные города:\n");
@@ -216,11 +216,13 @@ impl Bot {
                 }
                 self.choices = next;
                 self.sessions.remove(&user);
-                self.tg.text(chat, "Список выбранных городов очищен.")
+                self.tg.text(chat, "Список выбранных городов очищен. Чтобы начать снова, отправь /cityname Москва или укажи свой город.")
             }
             "/more" => self.page(chat, user, ""),
             "/loc" => self.tg.location_prompt(chat, 1),
             "/sortdistance" => self.sort(chat, user, false),
+            _ if text.starts_with('/') => self.tg.text(chat, "Такой команды нет. /help покажет примеры."),
+            _ if !self.choices.contains_key(&user) && Formula::parse(text).is_ok() => self.tg.text(chat, FIRST_CITY),
             _ if !self.choices.contains_key(&user) => self.suggest(chat, text),
             _ => self.formula(chat, user, text),
         }
@@ -230,7 +232,7 @@ impl Bot {
         if list.is_empty() {
             return self.tg.text(
                 chat,
-                "Ничего не найдено. Попробуй другой фрагмент названия.",
+                "Город не найден. Попробуй часть названия, например /cityname Зеленог.",
             );
         }
         let mut text = format!(
@@ -260,7 +262,7 @@ impl Bot {
             .filter(|s| !s.is_empty())
             .collect();
         if codes.is_empty() {
-            return self.tg.text(chat, "Формат: /city <код> [код2 ...]");
+            return self.tg.text(chat, "Укажи код после команды. Например, /city 77000000000 выберет Москву. Узнать код своего города можно через /cityname.");
         }
         let mut next = self.choices.clone();
         let merged = next.entry(user).or_default();
@@ -288,7 +290,7 @@ impl Bot {
         if before == total {
             return self.tg.text(
                 chat,
-                "Эти города уже выбраны. /citylist покажет текущий список.",
+                "Эти города уже выбраны. Теперь отправь формулу, например X2. /citylist покажет текущий список.",
             );
         }
         if storage::save(&self.path, &next).is_err() {
@@ -296,7 +298,7 @@ impl Bot {
         }
         self.choices = next;
         self.sessions.remove(&user);
-        self.tg.text(chat,&format!("Добавлено городов: {}.\nТеперь выбрано: {total}.\nПоиск будет идти по выбранным городам и их дочерним кодам.\nИспользуй /citylist для просмотра.",total-before))
+        self.tg.text(chat,&format!("Добавлено городов: {}.\nТеперь выбрано: {total}.\nПоиск будет идти по выбранным городам и их дочерним кодам.\nТеперь отправь формулу отдельным сообщением, например X2 или дом X3+1, корп. X5+3. /citylist покажет выбранные города.",total-before))
     }
     fn street_filter(&mut self, chat: i64, user: i64, raw: &str) -> Result<()> {
         let current = self
@@ -344,12 +346,12 @@ impl Bot {
             session.results.clear();
             session.offset = 0;
         }
-        self.tg.text(chat, &reply)
+        self.tg.text(chat, &format!("{reply} Теперь отправь формулу, например X2."))
     }
     fn formula(&mut self, chat: i64, user: i64, text: &str) -> Result<()> {
         let f = match Formula::parse(text) {
             Ok(f) => f,
-            Err(e) => return self.tg.text(chat, &format!("Некорректная формула: {e}")),
+            Err(_) => return self.tg.text(chat, "Не удалось прочитать формулу. Введи только номер или выражение, например X2+1, 12/3 или дом X3+1, корп. X5+3. Ещё примеры — /help."),
         };
         self.tg.text(
             chat,
@@ -382,7 +384,7 @@ impl Bot {
         let n = all.len();
         if n == 0 {
             self.sessions.remove(&user);
-            return self.tg.text(chat, "Совпадений не найдено.");
+            return self.tg.text(chat, "Совпадений не найдено. Проверь города через /citylist и типы улиц через /street. Чтобы искать по всем типам, отправь /street все и повтори формулу.");
         }
         let session = self.sessions.entry(user).or_default();
         session.results = all;
@@ -398,7 +400,7 @@ impl Bot {
         else {
             return self
                 .tg
-                .text(chat, "Нет активного поиска. Сначала отправь формулу.");
+                .text(chat, "Пока нет списка адресов. Выбери город и отправь формулу, например X2.");
         };
         let total = s.results.len();
         if s.offset >= total {
@@ -441,7 +443,7 @@ impl Bot {
         };
         let s = self.sessions.get_mut(&user).unwrap();
         if s.results.is_empty() {
-            return self.tg.text(chat,if auto{"Геопозиция сохранена. Теперь отправь формулу — результаты будут доступны для сортировки по расстоянию."}else{"Нет активного поиска. Сначала отправь формулу."});
+            return self.tg.text(chat,if auto{"Геопозиция сохранена. Теперь отправь формулу — результаты будут доступны для сортировки по расстоянию."}else{"Пока нет списка адресов. Выбери город и отправь формулу, например X2."});
         }
         let mut sorted = s.results.clone();
         if let Err(e) = self.geo.sort(&mut sorted, origin) {
@@ -474,9 +476,30 @@ impl Bot {
         self.page(chat, user, "")
     }
 }
-const START: &str = "Привет! Я бот Sledopyt Addresses.\n\n1) Найди город: /cityname <часть названия>, например /cityname москва\n2) Добавь 1+ города в поиск: /city <код>\n3) Проверь выбранные: /citylist\n4) Отправь формулу дома, например: 1 + 3*x2 - 4*x5 + \"б\"\n5) Для сортировки по расстоянию: /loc, затем /sortdistance\n\nКоманды: /cities, /cityname <текст>, /city <код>, /citylist, /cityclear, /street, /more, /loc, /sortdistance, /help";
-const HELP: &str = "Формула поддерживает:\n- целые числа\n- переменные x1, x2, x3 ...\n- операции + и -\n- умножение коэффициента на xN (например 4*x2)\n- суффикс буквой: + \"б\"\n\nПример: 1 + 3*x2 - 4*x5 + \"б\"\n\nНомер дома может состоять из нескольких формул: дом X3+1, корп. X5+3; 12/3; 12/3к2стр1; 7 лит. А. Косая черта разделяет части номера. Числа в названии улицы читаются словами: 9 Мая → Девятого Мая (X2 = 6), 5-й Донской → Пятый Донской. Тип улицы в отсчёт не входит.\n\n/street ул пер — фильтр по типам, /street все — снять. Пр — проезд и проспект, пр-д и пр-кт выбираются отдельно.\n\nГорода:\n- поиск: /cityname <подстрока>\n- добавить в выбор: /city <код>\n- список выбора: /citylist\n- очистить выбор: /cityclear\n\nРасстояния:\n- отправить геопозицию: /loc\n- отсортировать текущую выдачу по расстоянию: /sortdistance";
-const CITIES: &str = "Городов очень много, поэтому используй поиск по подстроке:\n/cityname <часть названия>\n\nПример:\n/cityname москва\n\nЯ предложу до 50 вариантов с кодами для /city <код>.";
+const START: &str = "Я ищу дома по формулам из загадок «Следопыта». Попробуй на примере Москвы. Отправляй по одному сообщению.
+
+1. Отправь /cityname Москва и нажми кнопку с кодом города. Можно сразу отправить /city 77000000000.
+2. Отправь X2. Бот проверит вторую букву названия каждой улицы. Например, «9 Мая» читается как «Девятого Мая». Вторая буква Е, её номер 6, поэтому среди результатов будет дом 6 на улице 9 Мая.
+3. Хочешь искать только переулки? Отправь /street пер, затем повтори X2. Вернуть все типы можно командой /street все.
+
+/help — примеры для дроби, корпуса и сортировки по расстоянию.";
+const HELP: &str = "С чего начать
+Отправь /cityname Москва и выбери город кнопкой. Для Москвы можно сразу отправить /city 77000000000. /citylist покажет выбранные города, /cityclear очистит выбор.
+
+Что вводить
+Отправляй одну формулу обычным сообщением, без команды. X1 — первая буква названия улицы, X2 — вторая. Считаем по русскому алфавиту с Ё. Слова «улица» и «проезд» в счёт не входят.
+
+X2 — для улицы 9 Мая это Е в слове «Девятого», то есть дом 6.
+Дом X3+1, корп. X5+3 — для 5-го Донского проезда считаем по слову «Пятый». Т = 20, Й = 11. Получается дом 21, корпус 14.
+X2 / 3 — посчитать первую часть номера и найти дом с дробью 3. Можно ввести и готовый номер, например 12/3 или 12/3к2стр1.
+2*X1+1 — удвоить номер первой буквы и прибавить один. Для буквенного суффикса напиши X1 + \"б\".
+
+Как сузить список
+/street ул пер — искать только улицы и переулки. /street пр-д — только проезды, /street пр-кт — только проспекты. После выбора отправь формулу снова. /street все вернёт все типы.
+
+/more — следующая страница. /loc — отправить геопозицию и увидеть ближайшие результаты. /sortdistance — повторить сортировку.";
+const CITIES: &str = "Напиши /cityname Москва или часть названия, например /cityname Зеленог. Нажми кнопку с подходящим кодом. Можно добавить несколько городов по очереди. /citylist покажет, где будет искать бот.";
+const FIRST_CITY: &str = "Сначала выбери город. Отправь /cityname Москва и нажми кнопку нужного города. Затем отправь формулу, например X2.";
 
 #[cfg(test)]
 mod tests {
@@ -646,6 +669,9 @@ mod tests {
                 .iter()
                 .any(|b| b["text"].as_str().unwrap().contains("(0.0 км)"))
         );
+        for example in ["/city 77000000000", "12/3к2стр1", "Пятый", "/street все"] {
+            assert!(bodies.iter().any(|b| b["text"].as_str().is_some_and(|s| s.contains(example))));
+        }
         assert!(bodies.iter().all(|b| b["chat_id"] == 7));
         drop(bodies);
         let (_, address) = app.tg.base.split_once("//").unwrap();
