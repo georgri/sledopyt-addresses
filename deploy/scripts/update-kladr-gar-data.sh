@@ -3,26 +3,34 @@ set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$root"
-set -a
-source .env
-set +a
+# systemd reads .env with EnvironmentFile. Retain direct invocation for operators.
+if [[ -z ${INVOCATION_ID:-} ]]; then
+    set -a
+    source .env
+    set +a
+    unset TELEGRAM_BOT_TOKEN
+fi
 mkdir -p data/.tmp-update
 exec 9>data/.data-update.lock
 flock -n 9 || { echo "An update is already running"; exit 0; }
-stage=$(mktemp -d "$root/data/.tmp-update/run.XXXXXX")
-inside="/app/data/${stage#"$root/data/"}"
-socket="$stage/relay.sock"
-image=${APP_IMAGE:-sledopyt-addresses_sledopyt-addresses}
+bin=/usr/local/lib/sledopyt-addresses
 regions=${GAR_OVERLAY_REGIONS:-77,78}
-kladr=${KLADR_SOURCE_PATH:-/app/data/BASE.7z}
-gar=${GAR_DATA_PATH:-/app/data/gar_overlay.json}
-[[ "$kladr" == /app/data/* && "$gar" == /app/data/* ]]
-local_kladr="$root/data/${kladr#/app/data/}"
-local_gar="$root/data/${gar#/app/data/}"
+local_kladr=$(realpath -m -- "${KLADR_SOURCE_PATH:-data/BASE.7z}")
+local_gar=$(realpath -m -- "${GAR_DATA_PATH:-data/gar_overlay.json}")
+[[ "$local_kladr" == "$root/data/"* && "$local_gar" == "$root/data/"* && "$local_kladr" != "$local_gar" ]] || {
+    echo "Expected two distinct database paths inside $root/data" >&2
+    exit 1
+}
 manifest="$root/data/.sledopyt-release"
+stage=$(mktemp -d "$root/data/.tmp-update/run.XXXXXX")
+socket="$stage/relay.sock"
 publishing=0
 restore_file() {
-    if [[ -f "$1" ]]; then mv -f "$1" "$2"; else rm -f -- "$2"; fi
+    if [[ -f "$1" ]]; then
+        [[ "$1" -ef "$2" ]] || mv -f "$1" "$2"
+    else
+        rm -f -- "$2"
+    fi
 }
 cleanup() {
     local rc=$?
@@ -65,7 +73,7 @@ for field in ("Kladr47ZUrl", "GarXMLFullURL"):
     print(link)
 PY
 mapfile -t urls < "$stage/urls"
-printf '%s\n' "${urls[0]}" "${urls[1]}" "$regions" "house-parts-v1" "$kladr" "$gar" > "$stage/manifest"
+printf '%s\n' "${urls[0]}" "${urls[1]}" "$regions" "house-parts-v1" "$local_kladr" "$local_gar" > "$stage/manifest"
 if [[ -s "$local_kladr" && -s "$local_gar" ]] && cmp -s "$manifest" "$stage/manifest"; then
     echo "Both address databases are up to date"
     exit 0
@@ -73,22 +81,20 @@ fi
 printf 'KLADR %s\nGAR %s\n' "${urls[@]}"
 old=()
 if [[ -f "$manifest" ]]; then mapfile -t old < "$manifest"; fi
-if [[ "${old[0]:-}" == "${urls[0]}" && "${old[4]:-}" == "$kladr" && -s "$local_kladr" ]]; then
+if [[ "${old[0]:-}" == "${urls[0]}" && "${old[4]:-}" == "$local_kladr" && -s "$local_kladr" ]]; then
     ln "$local_kladr" "$stage/BASE.7z"
 else
     curl -fLsS --retry 3 --connect-timeout 20 --max-time 1200 "${urls[0]}" -o "$stage/BASE.7z"
 fi
-if [[ "${old[1]:-}" == "${urls[1]}" && "${old[2]:-}" == "$regions" && "${old[3]:-}" == house-parts-v1 && "${old[5]:-}" == "$gar" && -s "$local_gar" ]]; then
+if [[ "${old[1]:-}" == "${urls[1]}" && "${old[2]:-}" == "$regions" && "${old[3]:-}" == house-parts-v1 && "${old[5]:-}" == "$local_gar" && -s "$local_gar" ]]; then
     ln "$local_gar" "$stage/gar_overlay.json"
 else
-    docker run --rm --network host --entrypoint /usr/local/bin/gar-fetch \
-        -e GOMEMLIMIT=1GiB -e GOGC=50 -e HTTPS_PROXY -e HTTP_PROXY -e NO_PROXY \
-        -v "$root/data:/app/data" "$image" -zip-url "${urls[1]}" -regions "$regions" -out "$inside/gar_overlay.json"
+    GOMEMLIMIT=1GiB GOGC=50 "$bin/gar-fetch" \
+        -zip-url "${urls[1]}" -regions "$regions" -out "$stage/gar_overlay.json"
 fi
-docker run --rm --network none -v "$root/data:/app/data:ro" \
-    -e KLADR_SOURCE_PATH="$inside/BASE.7z" -e GAR_DATA_PATH="$inside/gar_overlay.json" \
-    -e ONESHOT_CITY_CODE=77000000000 -e ONESHOT_FORMULA=10 -e ONESHOT_LIMIT=1 \
-    "$image" > "$stage/check"
+KLADR_SOURCE_PATH="$stage/BASE.7z" GAR_DATA_PATH="$stage/gar_overlay.json" \
+    ONESHOT_CITY_CODE=77000000000 ONESHOT_FORMULA=10 ONESHOT_LIMIT=1 \
+    "$bin/sledopyt-addresses" > "$stage/check"
 grep -q 'matches=1$' "$stage/check"
 mkdir -p "$(dirname "$local_kladr")" "$(dirname "$local_gar")"
 if [[ -f "$local_kladr" ]]; then ln "$local_kladr" "$stage/old-kladr"; fi
@@ -97,12 +103,16 @@ publishing=1
 if ! [[ "$stage/BASE.7z" -ef "$local_kladr" ]]; then mv -f "$stage/BASE.7z" "$local_kladr"; fi
 if ! [[ "$stage/gar_overlay.json" -ef "$local_gar" ]]; then mv -f "$stage/gar_overlay.json" "$local_gar"; fi
 systemctl restart sledopyt-addresses.service
-started=""
+unit=sledopyt-addresses.service
+invocation=$(systemctl show -p InvocationID --value "$unit")
+[[ "$invocation" =~ ^[0-9a-f]{32}$ ]]
 for ((i=0;i<90;i++)); do
-    if [[ -z "$started" ]]; then started=$(docker inspect -f '{{.State.StartedAt}}' sledopyt-addresses 2>/dev/null || true); fi
-    if [[ -z "$started" ]]; then sleep 2; continue; fi
-    logs=$(docker logs --since "$started" --tail 50 sledopyt-addresses 2>&1 || true)
-    if [[ "$logs" == *"Telegram long polling ready"* ]]; then
+    if ! systemctl is-active --quiet "$unit" || [[ "$(systemctl show -p InvocationID --value "$unit")" != "$invocation" ]]; then
+        echo "Bot stopped or restarted while checking the new databases" >&2
+        exit 1
+    fi
+    if journalctl --quiet --no-pager -o cat -n 1 "_SYSTEMD_INVOCATION_ID=$invocation" \
+            --grep='^Telegram long polling ready$' | grep -Fxq 'Telegram long polling ready'; then
         mv -f "$stage/manifest" "$manifest"
         publishing=0
         echo "Updated databases loaded; Telegram polling is ready"

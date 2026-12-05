@@ -15,7 +15,7 @@ It finds `street + house` variants that satisfy a user formula (for example: `1 
 - Optional sorting of formula results by distance to current location (location share after prompt, or `/loc` + `/sortdistance`).
 - After distance sorting, bot sends a map link with as many nearest geocoded points as safely fit in URL length.
 - Optional GAR overlay: municipal/admin regions as selectable "cities" with their streets/houses.
-- Dockerized deployment.
+- Native systemd deployment and optional Docker Compose setup.
 
 ## Formula syntax
 
@@ -129,40 +129,31 @@ docker compose up --build -d
 docker compose logs -f
 ```
 
-## VPS deployment (systemd + Docker Compose)
+## VPS deployment with systemd
 
-On server:
+The units use `/root/sledopyt-addresses` as their working directory. Install the release binaries on the server and keep the databases, user state and geocoding cache under `data/`. On Ubuntu 22.04 the `p7zip-full` package supplies the `7z` executable. The updater also uses Bash, curl, OpenSSH, Python 3 and flock.
+
+Build on a compatible Linux system with Rust 1.90+ and Go, or install matching release binaries. Run these commands from the project directory:
 
 ```bash
-mkdir -p ~/sledopyt-addresses/data
-cd ~/sledopyt-addresses
-# copy project files here
-cp .env.example .env
-# set TELEGRAM_BOT_TOKEN and KLADR_SOURCE_PATH in .env
+cargo build --release --locked --bin sledopyt-addresses
+CGO_ENABLED=0 go build -o /tmp/sledopyt-gar-fetch ./cmd/gar-fetch
+sudo install -d /usr/local/lib/sledopyt-addresses
+sudo install -m 755 target/release/sledopyt-addresses /usr/local/lib/sledopyt-addresses/
+sudo install -m 755 /tmp/sledopyt-gar-fetch /usr/local/lib/sledopyt-addresses/gar-fetch
 ```
 
-Build the release with `docker compose build` when deploying source changes. The service uses the built images on restart. On its first start, it builds missing images.
-
-Install and start service:
+On first installation, copy `.env.example` to `.env` and set the Telegram token. When migrating from Compose, stop its service and change any `/app/data/` paths in the existing `.env` to `data/`, preserving the files and other settings.
 
 ```bash
-sudo cp deploy/systemd/sledopyt-addresses.service /etc/systemd/system/
+sudo install -m 644 deploy/systemd/sledopyt-* /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now sledopyt-addresses
-sudo systemctl status sledopyt-addresses
+sudo systemctl enable sledopyt-addresses.service
+sudo systemctl start sledopyt-data-update.service
+sudo systemctl enable --now sledopyt-addresses.service sledopyt-data-update.timer
 ```
 
-Enable nightly data refresh (KLADR + GAR) at 05:00:
-
-```bash
-sudo cp deploy/systemd/sledopyt-data-update.service /etc/systemd/system/
-sudo cp deploy/systemd/sledopyt-data-update.timer /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now sledopyt-data-update.timer
-sudo systemctl list-timers | rg sledopyt-data-update
-```
-
-The updater script `deploy/scripts/update-kladr-gar-data.sh` selects the latest KLADR and GAR independently from the official FIAS release catalogue. It validates staged files, reloads the bot, checks Telegram polling and records the installed versions. An unchanged pair is skipped.
+The updater checks KLADR and GAR releases independently. It stages the data, runs an offline Moscow search against the staged files, then publishes them and checks Telegram polling for the new systemd invocation. If startup fails it restores the prior databases. The daily timer runs at 05:00 with up to 10 minutes of random delay. Use `journalctl -u sledopyt-data-update.service` to inspect a run.
 
 ## Testing for large cities (Moscow / Moscow region)
 

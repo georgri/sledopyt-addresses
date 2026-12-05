@@ -1,12 +1,14 @@
 [Unit]
 Description=Sledopyt data updater (KLADR + GAR)
-After=network-online.target docker.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 User=root
 WorkingDirectory=/root/sledopyt-addresses
+EnvironmentFile=/root/sledopyt-addresses/.env
+UnsetEnvironment=TELEGRAM_BOT_TOKEN
 ExecStart=/root/sledopyt-addresses/deploy/scripts/update-kladr-gar-data.sh
 Nice=10
 IOSchedulingClass=best-effort

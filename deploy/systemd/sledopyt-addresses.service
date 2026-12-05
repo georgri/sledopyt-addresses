@@ -8,9 +8,7 @@ Type=simple
 User=root
 WorkingDirectory=/root/sledopyt-addresses
 EnvironmentFile=/root/sledopyt-addresses/.env
-ExecStartPre=/bin/sh -ec '/usr/bin/docker image inspect sledopyt-addresses_sledopyt-addresses sledopyt-addresses_gar-overlay-bootstrap >/dev/null 2>&1 || /usr/bin/docker-compose build'
-ExecStart=/usr/bin/docker-compose up --no-build
-ExecStop=/usr/bin/docker-compose down
+ExecStart=/usr/local/lib/sledopyt-addresses/sledopyt-addresses
 Restart=always
 RestartSec=10
 
